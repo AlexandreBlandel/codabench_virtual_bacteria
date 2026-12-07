@@ -7,8 +7,43 @@ outputs/
 __cache__/
 .pytest_cache/
 # local data home (benchopt prepare output)
-data/
+/benchmark/data/
 # local bundle / ingestion / scoring test runs
 _bundle/
 ingestion_res/
 scoring_res/
+
+# Local exploration
+/exploration/
+
+# Python environments
+.venv/
+venv/
+.env
+
+# Local datasets and generated artifacts
+/benchmark/data/
+/benchmark/outputs/
+/data/
+/cache/
+/embeddings/
+/checkpoints/
+/outputs/
+/logs/
+
+# Model weights
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+
+# Python caches
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+.ipynb_checkpoints/
+
+# IDE
+.vscode/
+.idea/
