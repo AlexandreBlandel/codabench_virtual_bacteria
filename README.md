@@ -4,7 +4,7 @@ Probabilistic prediction of bacterial gene expression from DNA sequences, experi
 
 This research project is developed as part of the DataCamp of the MSc in Data Science at Institut Polytechnique de Paris, using the [Virtual Bacteria challenge](https://www.codabench.org/competitions/18481/#/pages-tab).
 
-**Project status:** research design completed; implementation in progress. The official benchmark and local dataset are set up. Model performance has not yet been evaluated.
+The research design and encoder benchmark are complete. Expression-model implementation and score evaluation are the next stages.
 
 ## Scientific motivation
 
@@ -16,7 +16,7 @@ Genomic foundation models learn statistical patterns in DNA through self-supervi
 
 ## Dataset and prediction task
 
-The challenge comprises 88 bacterial species, 243 reference genomes and approximately 19,500 RNA-seq samples, with around 78 million gene–experiment observations across the dataset.
+The prepared public data contain 87 species, 243 reference genomes and 19,315 annotated RNA-seq runs. There are 72,858,920 prepared observations across Train and the four local evaluation regions.
 
 Each prediction uses three potential sources of information:
 
@@ -33,7 +33,7 @@ The benchmark evaluates generalization across four held-out partitions:
 | C | Unseen | Seen |
 | D | Unseen | Unseen |
 
-“Unseen” means absent from the training observations, not necessarily absent from the genome or metadata files. Split C is of particular scientific interest because it evaluates generalization to previously unseen genes.
+“Unseen” means absent from the observations supplied for fitting. The genome and metadata can still be available. C is the scientific priority because it evaluates transfer to unseen genes. The competition score gives equal weight to A, B and C.
 
 See the [data description](docs/Data_Description.md) for the file structure, identifiers and evaluation protocol.
 
@@ -43,16 +43,16 @@ The model predicts a negative binomial distribution for each target read count, 
 
 The initial architecture consists of four components:
 
-1. **Genomic encoder:** frozen Nucleotide Transformer v2 (100M parameters) produces contextualized token embeddings from strand-oriented DNA windows. A shared, trainable attention pooling layer aggregates the token embeddings.
-2. **Transcriptomic encoder:** a Deep Sets network combines genomic embeddings and observed read counts of other genes, using mean pooling to obtain a fixed-dimensional transcriptomic fingerprint.
+1. **Genomic encoder:** frozen Nucleotide Transformer v2 (100M parameters) produces contextualized token embeddings from strand-oriented DNA windows. Fixed compression summarizes 16 blocks by their componentwise mean and maximum. Shared trainable attention and projection turn the valid blocks into a 512-dimensional vector.
+2. **Transcriptomic encoder:** a Deep Sets network combines genomic embeddings with up to 512 authorized counts from other encoded genes. The fingerprint uses observations received during fitting and excludes the masked targets.
 3. **Context fusion:** the genomic embedding, transcriptomic fingerprint and experimental metadata are combined through a trainable tabular transformer.
 4. **Probabilistic prediction:** a negative binomial head is trained using a likelihood-based objective. Target counts are masked from the fingerprint and used only as supervision. Missing fingerprints are explicitly handled.
 
-Two genomic window sizes will be investigated: the CDS with upstream and downstream flanking regions, and an extended genomic context. A second architecture will replace static pooling for the target gene with cross-attention conditioned on the experimental metadata and transcriptomic fingerprint.
+The initial genomic window uses the CDS, 500 bp upstream and 100 bp downstream. The extended window uses 1,500 bp upstream and 500 bp downstream. A later fusion approach will test cross-attention over the target gene's compressed blocks conditioned on the experimental metadata and transcriptomic fingerprint.
 
 ### Computational strategy
 
-The frozen genomic encoder allows token embeddings to be reused across experiments. Planned optimizations include DNA window deduplication, FP16 caching, grouped computation and efficient batching. The implementation will be benchmarked against the competition's one-hour training and evaluation budget, with 16 GB of GPU memory. The feasibility of external caches for submission remains to be verified.
+The local encoder benchmark measured end-to-end throughput of about 103 windows/s on the initial window and 57 windows/s on the extended window with length bucketing. The first implementation will test a stratified training subset, store fixed FP16 blocks and encode missing target windows at inference. The total must fit the competition's one-hour training and evaluation budget. Throughput on the T4 and permission to ship precomputed caches remain open. [Encoder benchmark results](docs/Progress.md)
 
 ## Documentation
 
@@ -61,9 +61,9 @@ Detailed research notes (in French) complement this overview:
 | Document | Scope |
 | --- | --- |
 | [Biological background](docs/Fiche_genetique_ADN_ARN_expression_v4.pdf) | DNA, RNA, genes and gene regulation |
-| [Machine learning formulation](docs/Fiche_ML_expression_genique_v5.pdf) | Prediction task, latent cell state and genomic context |
-| [Model architecture](docs/Fiche_architecture_ML_expression_genique_v11.pdf) | Mathematical formulation, attention pooling, Deep Sets and probabilistic prediction |
-| [Computational optimization](docs/Fiche_optimisation_computationnelle.pdf) | Memory, caching, batching and runtime constraints |
+| [Machine learning formulation](docs/Fiche_ML_expression_genique_v6.pdf) | Prediction task, latent cell state and genomic context |
+| [Model architecture](docs/Fiche_architecture_ML_expression_genique_v13.pdf) | Fixed compression, attention pooling, Deep Sets and probabilistic prediction |
+| [Computational optimization](docs/Fiche_optimisation_computationnelle_v2.pdf) | Encoder measurements, caching, batching and runtime constraints |
 
 ## Repository structure
 
@@ -77,14 +77,11 @@ src/
   models/           Genomic and transcriptomic encoders, prediction model
   training/         Masking, losses and training pipeline
   evaluation/       Evaluation utilities
-configs/            Experiment configurations
-scripts/            Training and utility scripts
-tests/              Tests
 solution/           Official submission entry point (to be adapted)
 tools/              Official competition utilities
 ```
 
-Datasets, exploratory notebooks, cached embeddings and model checkpoints are kept locally and excluded from version control. Some planned source directories are still empty.
+New model code is versioned in `src/` as it is developed. Experiment scripts, configurations, tests, notebooks, datasets and generated artifacts are kept locally.
 
 ## Getting started
 

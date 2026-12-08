@@ -63,8 +63,8 @@ A gene absent from the training observations can still have an available DNA seq
 
 ## Use in the model
 
-During training, selected counts are masked and predicted from the target DNA sequence, experimental metadata and the remaining authorized observations. At evaluation time, the partial transcriptome is constructed only from permitted observations. Hidden target counts must not contribute to the fingerprint, normalization factors or other model inputs.
+During training, selected counts are masked and predicted from the target DNA sequence, experimental metadata and permitted observations of other genes. The fingerprint is built from observations received in `fit()`, with Train for local evaluation and Train plus eval on Codabench. Hidden target counts are excluded from the fingerprint and from normalization learned by the model.
 
 The debug dataset is used first to validate the pipeline. The full public dataset is then used for training and split-specific evaluation. Small evaluation partitions, particularly in debug mode, should be interpreted with caution.
 
-For the proposed model architecture, see the [ML formulation](Fiche_ML_expression_genique_v5.pdf) and [architecture notes](Fiche_architecture_ML_expression_genique_v11.pdf). For official instructions, see the [challenge README](../README_challenge.md).
+For the proposed model architecture, see the [ML formulation](Fiche_ML_expression_genique_v6.pdf) and [architecture notes](Fiche_architecture_ML_expression_genique_v13.pdf). For official instructions, see the [challenge README](../README_challenge.md).
