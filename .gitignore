@@ -1,27 +1,14 @@
-.DS_Store
-*.pyc
-__pycache__/
-*.zip
-# benchopt run outputs and caches
-outputs/
-__cache__/
-.pytest_cache/
-# local data home (benchopt prepare output)
-/benchmark/data/
-# local bundle / ingestion / scoring test runs
-_bundle/
-ingestion_res/
-scoring_res/
-
-# Local exploration
+# Private research workspace
+/AGENTS.md
 /exploration/
+/scripts/
+/configs/
+/tests/
+/.agents/
+/.codex/
+/docs/Fiche_architecture_ML_expression_genique_v11.pdf
 
-# Python environments
-.venv/
-venv/
-.env
-
-# Local datasets and generated artifacts
+# Local data, caches and benchmark outputs
 /benchmark/data/
 /benchmark/outputs/
 /data/
@@ -30,20 +17,59 @@ venv/
 /checkpoints/
 /outputs/
 /logs/
+/_bundle/
+/ingestion_res/
+/scoring_res/
 
-# Model weights
+# Environments and local settings
+/.venv/
+/venv/
+/.direnv/
+/.vscode/
+/.idea/
+/.aws/
+
+# Weights, embeddings and generated data
 *.pt
 *.pth
 *.ckpt
 *.safetensors
+*.bin
+*.onnx
+*.gguf
+*.npy
+*.npz
+*.pkl
+*.pickle
+*.joblib
+*.parquet
+*.arrow
+*.gbff
+*.zip
 
-# Python caches
+# Credentials
+/.envrc
+/secrets/
+.env
+.env.*
+.netrc
+.npmrc
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Cache and temporary files
+__cache__/
 __pycache__/
 *.pyc
 .pytest_cache/
 .ruff_cache/
 .ipynb_checkpoints/
-
-# IDE
-.vscode/
-.idea/
+.DS_Store
+Thumbs.db
+*.log
+*.tmp
+*.swp
+*.swo
+*~
