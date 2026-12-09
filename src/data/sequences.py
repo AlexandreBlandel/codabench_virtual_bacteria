@@ -180,3 +180,48 @@ def extract_window(
         cds_length=cds_length,
         downstream_length=downstream,
     )
+
+
+def iter_genomic_windows(
+    feature_annotations,
+    genomes_dir,
+    upstream=500,
+    downstream=100,
+):
+    """Iterate over genomic windows for indexed feature annotations.
+
+    GenBank files are loaded one genome at a time to limit memory
+    consumption and avoid redundant parsing.
+
+    Args:
+        feature_annotations (pd.DataFrame): Feature annotations
+            containing gene_idx and genomic coordinates.
+        genomes_dir (str or Path): Directory containing GenBank files.
+        upstream (int): Requested upstream flank length.
+        downstream (int): Requested downstream flank length.
+
+    Yields:
+        tuple: A pair containing gene_idx and its GenomicWindow.
+    """
+    genomes_dir = Path(genomes_dir)
+
+    if feature_annotations["gene_idx"].duplicated().any():
+        raise ValueError("Duplicate gene indices.")
+
+    for genome_id, group in feature_annotations.groupby(
+        "genome_id", sort=True
+    ):
+        path = genomes_dir / f"{genome_id}.gbff"
+        records = index_records(path)
+
+        group = group.sort_values("gene_idx")
+
+        for annotation in group.itertuples(index=False):
+            window = extract_window(
+                annotation,
+                records,
+                upstream=upstream,
+                downstream=downstream,
+            )
+
+            yield annotation.gene_idx, window
