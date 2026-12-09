@@ -1,14 +1,10 @@
-# Private research workspace
-/AGENTS.md
+# Local research workspace
 /exploration/
 /scripts/
 /configs/
 /tests/
-/.agents/
-/.codex/
-/docs/Fiche_architecture_ML_expression_genique_v11.pdf
 
-# Local data, caches and benchmark outputs
+# Prepared data and experiment outputs
 /benchmark/data/
 /benchmark/outputs/
 /data/
@@ -17,19 +13,18 @@
 /checkpoints/
 /outputs/
 /logs/
+
+# Benchmark packaging and replay
 /_bundle/
 /ingestion_res/
 /scoring_res/
 
-# Environments and local settings
+# Python environments
 /.venv/
 /venv/
 /.direnv/
-/.vscode/
-/.idea/
-/.aws/
 
-# Weights, embeddings and generated data
+# Model weights, embeddings, and generated data
 *.pt
 *.pth
 *.ckpt
@@ -47,7 +42,8 @@
 *.gbff
 *.zip
 
-# Credentials
+# Secrets and credentials
+/.aws/
 /.envrc
 /secrets/
 .env
@@ -59,13 +55,17 @@
 *.p12
 *.pfx
 
-# Cache and temporary files
+# Python and Jupyter caches
 __cache__/
 __pycache__/
 *.pyc
 .pytest_cache/
 .ruff_cache/
 .ipynb_checkpoints/
+
+# Editor settings, OS metadata, and temporary files
+/.vscode/
+/.idea/
 .DS_Store
 Thumbs.db
 *.log
