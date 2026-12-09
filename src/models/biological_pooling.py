@@ -162,3 +162,212 @@ def assign_tokens_to_blocks(token_spans, boundaries):
         doubled_midpoints,
         side="right",
     )
+
+@dataclass
+class CompressedBatch:
+    """Store completed biological representations.
+
+    Attributes:
+        representation_indices (np.ndarray): Representation IDs.
+        blocks (torch.Tensor): FP16 CPU tensor of shape
+            (batch_size, 16, 1024).
+        block_masks (torch.Tensor): Boolean CPU tensor of shape
+            (batch_size, 16).
+    """
+
+    representation_indices: np.ndarray
+    blocks: torch.Tensor
+    block_masks: torch.Tensor
+
+
+@torch.inference_mode()
+def reduce_encoded_batch(
+    encoded_batch,
+    tokenizer,
+    sequences,
+    representations_by_sequence,
+):
+    """Compute partial biological block statistics on the encoder device.
+
+    Multiple representations of the same DNA sequence reuse the
+    same contextual embeddings.
+
+    Args:
+        encoded_batch (EncodedBatch): Contextual token embeddings.
+        tokenizer: Nucleotide Transformer tokenizer.
+        sequences (list[str]): Unique genomic sequences.
+        representations_by_sequence (dict): Mapping from sequence IDs
+            to pairs of representation IDs and block boundaries.
+
+    Returns:
+        tuple: Representation IDs, expected token counts, block sums,
+            block maxima and observed token counts.
+    """
+    hidden = encoded_batch.hidden_states
+
+    batch_size, width, dimension = hidden.shape
+
+    if dimension != EMBEDDING_DIM:
+        raise ValueError("Unexpected embedding dimension.")
+
+    representation_ids = []
+    representation_slots = {}
+    expected_tokens = []
+
+    flat_token_indices = []
+    flat_block_indices = []
+
+    spans_by_sequence = {}
+
+    for row, chunk in enumerate(encoded_batch.chunks):
+        sequence_idx = chunk.sequence_idx
+
+        if sequence_idx not in spans_by_sequence:
+            spans_by_sequence[sequence_idx] = get_token_spans(
+                tokenizer,
+                sequences[sequence_idx],
+                chunk.dna_token_ids,
+            )
+
+        spans = spans_by_sequence[sequence_idx][
+            chunk.token_start:chunk.token_stop
+        ]
+
+        n_tokens = len(spans)
+
+        if n_tokens != len(chunk.input_ids) - 1:
+            raise ValueError("Inconsistent chunk token coordinates.")
+
+        # Position zero is CLS. Padding is excluded by construction.
+        token_indices = (
+            row * width
+            + np.arange(1, n_tokens + 1, dtype=np.int64)
+        )
+
+        for representation_idx, boundaries in (
+            representations_by_sequence[sequence_idx]
+        ):
+            if representation_idx not in representation_slots:
+                representation_slots[representation_idx] = len(
+                    representation_ids
+                )
+
+                representation_ids.append(representation_idx)
+                expected_tokens.append(len(chunk.dna_token_ids))
+
+            slot = representation_slots[representation_idx]
+
+            block_indices = assign_tokens_to_blocks(
+                spans,
+                boundaries,
+            )
+
+            # Each representation receives its own 16 block indices.
+            flat_block_indices.append(
+                slot * N_BLOCKS + block_indices
+            )
+
+            flat_token_indices.append(token_indices)
+
+    if not representation_ids:
+        raise ValueError("No biological representations to compress.")
+
+    flat_token_indices = np.concatenate(flat_token_indices)
+    flat_block_indices = np.concatenate(flat_block_indices)
+
+    n_representations = len(representation_ids)
+    n_groups = n_representations * N_BLOCKS
+
+    counts = np.bincount(
+        flat_block_indices,
+        minlength=n_groups,
+    ).reshape(n_representations, N_BLOCKS)
+
+    token_index = torch.as_tensor(
+        flat_token_indices,
+        device=hidden.device,
+        dtype=torch.long,
+    )
+
+    block_index = torch.as_tensor(
+        flat_block_indices,
+        device=hidden.device,
+        dtype=torch.long,
+    )
+
+    values = hidden.reshape(-1, dimension).index_select(
+        0,
+        token_index,
+    ).float()
+
+    sums = torch.zeros(
+        (n_groups, dimension),
+        device=hidden.device,
+        dtype=torch.float32,
+    )
+
+    maxima = torch.full(
+        (n_groups, dimension),
+        -torch.inf,
+        device=hidden.device,
+        dtype=torch.float32,
+    )
+
+    sums.index_add_(0, block_index, values)
+
+    maxima.scatter_reduce_(
+        0,
+        block_index[:, None].expand_as(values),
+        values,
+        reduce="amax",
+        include_self=True,
+    )
+
+    return (
+        np.asarray(representation_ids, dtype=np.int32),
+        np.asarray(expected_tokens, dtype=np.int64),
+        sums.reshape(n_representations, N_BLOCKS, dimension),
+        maxima.reshape(n_representations, N_BLOCKS, dimension),
+        counts,
+    )
+
+
+@torch.inference_mode()
+def finalize_block_statistics(sums, maxima, counts):
+    """Convert complete block statistics into fixed representations.
+
+    Empty blocks are filled with zeros and marked as invalid.
+
+    Args:
+        sums (torch.Tensor): FP32 block sums.
+        maxima (torch.Tensor): FP32 block maxima.
+        counts (np.ndarray): Number of DNA tokens in each block.
+
+    Returns:
+        tuple[torch.Tensor, torch.Tensor]: FP16 compressed blocks
+            and Boolean validity masks on CPU.
+    """
+    counts = torch.as_tensor(
+        counts,
+        device=sums.device,
+    )
+
+    mask = counts > 0
+
+    means = sums / counts.clamp_min(1).unsqueeze(-1)
+
+    means = means.masked_fill(
+        ~mask.unsqueeze(-1),
+        0.0,
+    )
+
+    maxima = maxima.masked_fill(
+        ~mask.unsqueeze(-1),
+        0.0,
+    )
+
+    blocks = torch.cat((means, maxima), dim=-1)
+
+    return blocks.to(torch.float16).cpu(), mask.cpu()
+
+
