@@ -236,3 +236,318 @@ def initialize_cache_manifest(root, expected):
             temporary.unlink(missing_ok=True)
 
     return expected
+
+
+class BiologicalCache:
+    """Incrementally populated disk cache of genomic representations.
+
+    Shards are immutable after publication. Representation indices
+    map to physical shard and row indices through compact arrays.
+
+    The cache is intended for single-writer use.
+    """
+
+    def __init__(
+        self,
+        root,
+        genomic_data,
+        encoder_dtype="float16",
+        encoder_backend="auto",
+        shard_size=DEFAULT_SHARD_SIZE,
+        max_open_shards=DEFAULT_MAX_OPEN_SHARDS,
+    ):
+        """Initialize or reopen a compatible genomic cache.
+
+        Args:
+            root (str or Path): Cache directory.
+            genomic_data (dict): Indexed genomic data.
+            encoder_dtype (str): Frozen encoder precision.
+            encoder_backend (str): Encoder attention backend policy.
+            shard_size (int): Maximum size of newly written shards.
+            max_open_shards (int): Maximum cached memory maps.
+        """
+        if shard_size <= 0 or max_open_shards <= 0:
+            raise ValueError(
+                "Shard size and open-shard limit must be positive."
+            )
+
+        self.root = Path(root)
+        self.shard_size = int(shard_size)
+        self.max_open_shards = int(max_open_shards)
+
+        expected = build_cache_manifest(
+            genomic_data,
+            encoder_dtype=encoder_dtype,
+            encoder_backend=encoder_backend,
+        )
+
+        self.manifest = initialize_cache_manifest(
+            self.root,
+            expected,
+        )
+
+        self.n_representations = self.manifest[
+            "n_representations"
+        ]
+
+        # Negative locations identify uncached representations.
+        self._shard_by_rep = np.full(
+            self.n_representations,
+            -1,
+            dtype=np.int32,
+        )
+
+        self._row_by_rep = np.full(
+            self.n_representations,
+            -1,
+            dtype=np.int32,
+        )
+
+        self._shards = []
+        self._open_shards = OrderedDict()
+        self._n_cached = 0
+
+        for path in sorted(self.root.glob("shard_*")):
+            expected_name = (
+                f"shard_{len(self._shards):08d}"
+            )
+
+            if not path.is_dir() or path.name != expected_name:
+                raise ValueError(
+                    f"Unexpected cache shard: {path}"
+                )
+
+            self._register_shard(path)
+
+    def __len__(self):
+        """Return the number of cached representations."""
+        return self._n_cached
+
+    def _validate_indices(self, representation_indices):
+        """Normalize and validate requested representation IDs."""
+        indices = np.asarray(representation_indices)
+
+        if indices.ndim != 1:
+            raise ValueError(
+                "Representation indices must be one-dimensional."
+            )
+
+        if len(indices) == 0:
+            return np.empty(0, dtype=np.int64)
+
+        if not np.issubdtype(indices.dtype, np.integer):
+            raise ValueError(
+                "Representation indices must be integers."
+            )
+
+        if (
+            np.any(indices < 0)
+            or np.any(indices >= self.n_representations)
+        ):
+            raise IndexError(
+                "Representation index outside the cache domain."
+            )
+
+        return indices.astype(np.int64, copy=False)
+
+    def _register_shard(self, path):
+        """Validate a published shard and register its locations."""
+        indices = np.load(
+            path / "representation_indices.npy",
+            allow_pickle=False,
+        )
+
+        if indices.dtype != np.int32:
+            raise ValueError("Invalid shard index dtype.")
+
+        indices = self._validate_indices(indices)
+
+        if len(indices) == 0:
+            raise ValueError("Empty cache shard.")
+
+        if len(np.unique(indices)) != len(indices):
+            raise ValueError(
+                "Duplicate representation indices within shard."
+            )
+
+        if np.any(self._shard_by_rep[indices] >= 0):
+            raise ValueError(
+                "Representations occur in multiple cache shards."
+            )
+
+        embeddings = np.load(
+            path / "embeddings.npy",
+            mmap_mode="r",
+            allow_pickle=False,
+        )
+
+        masks = np.load(
+            path / "block_masks.npy",
+            mmap_mode="r",
+            allow_pickle=False,
+        )
+
+        if (
+            embeddings.shape
+            != (len(indices), N_BLOCKS, BLOCK_DIM)
+            or embeddings.dtype != np.float16
+        ):
+            raise ValueError(
+                "Invalid shard embedding shape or dtype."
+            )
+
+        if (
+            masks.shape != (len(indices), N_BLOCKS)
+            or masks.dtype != np.bool_
+        ):
+            raise ValueError(
+                "Invalid shard mask shape or dtype."
+            )
+
+        shard_idx = len(self._shards)
+
+        self._shard_by_rep[indices] = shard_idx
+
+        self._row_by_rep[indices] = np.arange(
+            len(indices),
+            dtype=np.int32,
+        )
+
+        self._shards.append(path)
+        self._n_cached += len(indices)
+
+    def _get_shard(self, shard_idx):
+        """Return memory-mapped embeddings and masks from a shard."""
+        if shard_idx in self._open_shards:
+            self._open_shards.move_to_end(shard_idx)
+
+            return self._open_shards[shard_idx]
+
+        path = self._shards[shard_idx]
+
+        embeddings = np.load(
+            path / "embeddings.npy",
+            mmap_mode="r",
+            allow_pickle=False,
+        )
+
+        masks = np.load(
+            path / "block_masks.npy",
+            mmap_mode="r",
+            allow_pickle=False,
+        )
+
+        self._open_shards[shard_idx] = (
+            embeddings,
+            masks,
+        )
+
+        if len(self._open_shards) > self.max_open_shards:
+            self._open_shards.popitem(last=False)
+
+        return embeddings, masks
+
+    def missing(self, representation_indices):
+        """Return sorted unique IDs absent from the cache.
+
+        Args:
+            representation_indices (array-like): Requested IDs.
+
+        Returns:
+            np.ndarray: Uncached representation IDs.
+        """
+        indices = self._validate_indices(
+            representation_indices
+        )
+
+        return np.unique(
+            indices[self._shard_by_rep[indices] < 0]
+        ).astype(np.int32)
+
+    def read(self, representation_indices):
+        """Read compressed representations in the requested order.
+
+        Duplicate requested indices are allowed. Reads are grouped
+        by shard and restored to the original request order.
+
+        Args:
+            representation_indices (array-like): Requested IDs.
+
+        Returns:
+            tuple[torch.Tensor, torch.Tensor]: FP16 embeddings and
+                Boolean masks as CPU tensors.
+
+        Raises:
+            KeyError: If any requested representation is missing.
+        """
+        indices = self._validate_indices(
+            representation_indices
+        )
+
+        shard_indices = self._shard_by_rep[indices]
+
+        if np.any(shard_indices < 0):
+            missing = indices[shard_indices < 0]
+
+            raise KeyError(
+                f"{len(missing)} requested entries are missing "
+                f"from the cache. Examples: {missing[:5].tolist()}"
+            )
+
+        blocks = np.empty(
+            (len(indices), N_BLOCKS, BLOCK_DIM),
+            dtype=np.float16,
+        )
+
+        masks = np.empty(
+            (len(indices), N_BLOCKS),
+            dtype=np.bool_,
+        )
+
+        if len(indices) == 0:
+            return (
+                torch.from_numpy(blocks),
+                torch.from_numpy(masks),
+            )
+
+        # Group requests by physical shard.
+        order = np.argsort(
+            shard_indices,
+            kind="stable",
+        )
+
+        sorted_shards = shard_indices[order]
+
+        group_boundaries = (
+            np.flatnonzero(np.diff(sorted_shards)) + 1
+        )
+
+        for positions in np.split(order, group_boundaries):
+            shard_idx = int(shard_indices[positions[0]])
+
+            row_indices = self._row_by_rep[
+                indices[positions]
+            ]
+
+            shard_blocks, shard_masks = self._get_shard(
+                shard_idx
+            )
+
+            # Advanced indexing copies only the requested rows.
+            blocks[positions] = shard_blocks[row_indices]
+            masks[positions] = shard_masks[row_indices]
+
+        return (
+            torch.from_numpy(blocks),
+            torch.from_numpy(masks),
+        )
+
+    def close(self):
+        """Release retained memory-mapped shard references."""
+        self._open_shards.clear()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        self.close()
