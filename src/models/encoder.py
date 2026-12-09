@@ -338,3 +338,362 @@ def _sdpa_forward(
         ),
     )
 
+@dataclass
+class EncodedBatch:
+    """Store token embeddings and their genomic chunk metadata.
+
+    Attributes:
+        chunks (tuple[TokenChunk, ...]): Encoded genomic segments.
+        hidden_states (torch.Tensor): Padded token embeddings of shape
+            (batch_size, padded_length, embedding_dim).
+        backend (str): Attention execution path used for this batch.
+    """
+
+    chunks: tuple[TokenChunk, ...]
+    hidden_states: torch.Tensor
+    backend: str
+
+    def dna_embeddings(self, index):
+        """Return embeddings excluding CLS and padding.
+
+        Args:
+            index (int): Position of the chunk within the batch.
+
+        Returns:
+            torch.Tensor: DNA token embeddings for the chunk.
+        """
+        length = len(self.chunks[index].input_ids)
+
+        return self.hidden_states[index, 1:length]
+
+
+class FrozenGenomicEncoder:
+    """Frozen Nucleotide Transformer encoder for genomic windows."""
+
+    def __init__(
+        self,
+        model_path,
+        device=None,
+        dtype=None,
+        backend="auto",
+    ):
+        """Initialize the frozen encoder and tokenizer.
+
+        Args:
+            model_path (str or Path): Local pinned model snapshot.
+            device (str or torch.device, optional): Execution device.
+            dtype (torch.dtype, optional): Model precision.
+                Defaults to FP16 on CUDA and FP32 on CPU.
+            backend (str): Auto, eager, flash or efficient attention.
+                Automatic selection falls back to corrected eager
+                attention if optimized kernels are unavailable.
+        """
+        if backend not in ("auto", "eager", "flash", "efficient"):
+            raise ValueError(f"Unknown attention backend: {backend}")
+
+        if device is None:
+            device = "cuda" if torch.cuda.is_available() else "cpu"
+
+        self.device = torch.device(device)
+
+        if dtype is None:
+            dtype = (
+                torch.float16
+                if self.device.type == "cuda"
+                else torch.float32
+            )
+
+        if dtype not in (torch.float16, torch.float32):
+            raise ValueError("Unsupported encoder precision.")
+
+        if self.device.type == "cpu" and dtype == torch.float16:
+            raise ValueError("Use FP32 for CPU encoding.")
+
+        if (
+            self.device.type != "cuda"
+            and backend in BACKENDS
+        ):
+            raise ValueError("Optimized backends require CUDA.")
+
+        self.dtype = dtype
+        self.backend = backend
+
+        self.inside_sdpa = False
+        self.key_mask = None
+
+        self._hooks = []
+        self._patched_attention = []
+        self._unavailable_backends = set()
+
+        self.tokenizer = AutoTokenizer.from_pretrained(
+            model_path,
+            local_files_only=True,
+        )
+
+        if (
+            self.tokenizer.padding_side != "right"
+            or self.tokenizer.model_max_length != MAX_TOKENS
+        ):
+            raise ValueError("Unexpected tokenizer configuration.")
+
+        model = AutoModelForMaskedLM.from_pretrained(
+            model_path,
+            trust_remote_code=True,
+            use_safetensors=True,
+            torch_dtype=dtype,
+            local_files_only=True,
+        )
+
+        # Only the contextual encoder is required.
+        self.encoder = model.esm
+
+        del model
+
+        if self.encoder.config.hidden_size != EMBEDDING_DIM:
+            raise ValueError("Unexpected genomic embedding dimension.")
+
+        self.encoder.requires_grad_(False)
+        self.encoder.eval()
+        self.encoder.to(self.device)
+
+        self._configure_attention()
+
+    def _configure_attention(self):
+        """Install inference-only attention optimizations."""
+        for layer in self.encoder.encoder.layer:
+            attention = layer.attention.self
+
+            if self.dtype == torch.float16:
+                handle = attention.dropout.register_forward_hook(
+                    partial(_match_value_dtype, attention)
+                )
+
+                self._hooks.append(handle)
+
+            if self.backend != "eager":
+                original = attention.forward
+
+                self._patched_attention.append(
+                    (attention, original)
+                )
+
+                attention.forward = partial(
+                    _sdpa_forward,
+                    attention,
+                    original,
+                    self,
+                )
+
+    def _backend_candidates(self, padded):
+        """Return attention backends in order of preference."""
+        if self.backend != "auto":
+            return [self.backend]
+
+        if (
+            self.device.type != "cuda"
+            or self.dtype != torch.float16
+        ):
+            return ["eager"]
+
+        major, _ = torch.cuda.get_device_capability(
+            self.device
+        )
+
+        if major >= 8 and not padded:
+            return ["flash", "efficient", "eager"]
+
+        return ["efficient", "eager"]
+
+    def _forward(self, input_ids, attention_mask, backend, padded):
+        """Run one frozen encoder forward pass."""
+        self.inside_sdpa = backend != "eager"
+
+        try:
+            if self.inside_sdpa and padded:
+                keep = attention_mask[:, None, None, :]
+
+                # Align mask row strides without adding visible tokens.
+                width = keep.shape[-1]
+                aligned = (width + 7) // 8 * 8
+
+                self.key_mask = F.pad(
+                    keep,
+                    (0, aligned - width),
+                )[..., :width]
+
+            def forward():
+                return self.encoder(
+                    input_ids=input_ids,
+                    attention_mask=attention_mask,
+                    output_hidden_states=False,
+                    output_attentions=False,
+                    return_dict=True,
+                ).last_hidden_state
+
+            with torch.autocast(
+                device_type=self.device.type,
+                enabled=False,
+            ):
+                if backend == "eager":
+                    return forward()
+
+                with sdpa_kernel([BACKENDS[backend]]):
+                    return forward()
+
+        finally:
+            self.inside_sdpa = False
+            self.key_mask = None
+
+    @staticmethod
+    def _kernel_unavailable(error):
+        """Identify unsupported SDPA kernel errors."""
+        message = str(error).lower()
+
+        return any(
+            pattern in message
+            for pattern in (
+                "no available kernel",
+                "no viable backend",
+                "no suitable kernel",
+            )
+        )
+
+    @torch.inference_mode()
+    def encode_batch(self, chunks):
+        """Encode a batch of genomic token segments.
+
+        Args:
+            chunks (list[TokenChunk]): Segments to encode.
+
+        Returns:
+            EncodedBatch: Padded contextual embeddings and metadata.
+
+        Raises:
+            RuntimeError: If encoding fails for reasons other than
+                an unavailable optimized attention kernel.
+        """
+        if self.encoder is None:
+            raise RuntimeError("The genomic encoder is closed.")
+
+        input_ids, attention_mask = collate_chunks(
+            chunks,
+            self.tokenizer.pad_token_id,
+        )
+
+        padded = not bool(attention_mask.all())
+
+        input_ids = input_ids.to(self.device)
+        attention_mask = attention_mask.to(self.device)
+
+        for backend in self._backend_candidates(padded):
+            backend_key = (backend, padded)
+
+            if backend_key in self._unavailable_backends:
+                continue
+
+            try:
+                hidden_states = self._forward(
+                    input_ids,
+                    attention_mask,
+                    backend,
+                    padded,
+                )
+
+            except RuntimeError as error:
+                if (
+                    self.backend != "auto"
+                    or backend == "eager"
+                    or not self._kernel_unavailable(error)
+                ):
+                    raise
+
+                self._unavailable_backends.add(backend_key)
+
+                warnings.warn(
+                    f"{backend} SDPA is unavailable. "
+                    "Trying the next attention backend.",
+                    RuntimeWarning,
+                )
+
+                continue
+
+            return EncodedBatch(
+                chunks=tuple(chunks),
+                hidden_states=hidden_states,
+                backend=backend,
+            )
+
+        raise RuntimeError("No compatible attention backend.")
+
+    def iter_encoded_batches(
+        self,
+        sequences,
+        sequence_indices,
+        batch_size=16,
+        tokenizer_batch_size=2048,
+    ):
+        """Stream contextual genomic embeddings in bounded batches.
+
+        Sequences are tokenized in groups to limit CPU memory usage.
+        Segments within each group are bucketed by token length.
+
+        Args:
+            sequences (list[str]): Unique genomic sequence collection.
+            sequence_indices (array-like): Sequence indices to encode.
+            batch_size (int): Maximum short-segment batch size.
+            tokenizer_batch_size (int): Number of sequences tokenized
+                before constructing length-aware batches.
+
+        Yields:
+            EncodedBatch: Contextual embeddings on the encoder device.
+        """
+        sequence_indices = list(map(int, sequence_indices))
+
+        if batch_size < 1 or tokenizer_batch_size < 1:
+            raise ValueError("Batch sizes must be positive.")
+
+        if len(set(sequence_indices)) != len(sequence_indices):
+            raise ValueError("Duplicate sequence indices.")
+
+        if any(
+            idx < 0 or idx >= len(sequences)
+            for idx in sequence_indices
+        ):
+            raise ValueError("Invalid sequence index.")
+
+        for start in range(
+            0, len(sequence_indices), tokenizer_batch_size
+        ):
+            group = sequence_indices[
+                start:start + tokenizer_batch_size
+            ]
+
+            chunks = tokenize_sequences(
+                self.tokenizer,
+                sequences,
+                group,
+            )
+
+            for batch in iter_length_batches(chunks, batch_size):
+                yield self.encode_batch(batch)
+
+    def close(self):
+        """Restore original attention methods and release the model."""
+        for handle in self._hooks:
+            handle.remove()
+
+        for attention, original in self._patched_attention:
+            attention.forward = original
+
+        self._hooks.clear()
+        self._patched_attention.clear()
+
+        self.encoder = None
+
+    def __enter__(self):
+        """Return the encoder for context-managed execution."""
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        """Release model resources when leaving the context."""
+        self.close()
