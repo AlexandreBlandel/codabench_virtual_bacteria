@@ -371,3 +371,202 @@ def finalize_block_statistics(sums, maxima, counts):
     return blocks.to(torch.float16).cpu(), mask.cpu()
 
 
+def iter_biological_pooling(
+    encoder,
+    genomic_data,
+    representation_indices,
+    batch_size=16,
+    tokenizer_batch_size=2048,
+):
+    """Stream fixed biological representations from frozen embeddings.
+
+    Each unique DNA sequence is encoded once. Partial statistics for
+    long sequences are retained until all their chunks are processed.
+
+    Args:
+        encoder (FrozenGenomicEncoder): Frozen genomic encoder.
+        genomic_data (dict): Output of deduplicate_windows.
+        representation_indices (array-like): Representations to compute.
+        batch_size (int): Maximum short-segment batch size.
+        tokenizer_batch_size (int): Tokenization group size.
+
+    Yields:
+        CompressedBatch: Completed FP16 biological representations
+            and their validity masks on CPU.
+
+    Raises:
+        ValueError: If requested representations are invalid.
+        RuntimeError: If chunk aggregation is incomplete or inconsistent.
+    """
+    representation_indices = list(
+        map(int, representation_indices)
+    )
+
+    if len(set(representation_indices)) != len(
+        representation_indices
+    ):
+        raise ValueError("Duplicate representation indices.")
+
+    if not representation_indices:
+        return
+
+    sequences = genomic_data["sequences"]
+
+    representations = genomic_data[
+        "representations"
+    ].set_index(
+        "representation_idx",
+        verify_integrity=True,
+    )
+
+    if not set(representation_indices).issubset(
+        representations.index
+    ):
+        raise ValueError("Unknown representation indices.")
+
+    selected = representations.loc[
+        representation_indices
+    ].reset_index()
+
+    representations_by_sequence = defaultdict(list)
+
+    for row in selected.itertuples(index=False):
+        sequence_idx = int(row.sequence_idx)
+
+        if not 0 <= sequence_idx < len(sequences):
+            raise ValueError("Invalid sequence index.")
+
+        boundaries = get_block_boundaries(
+            row.upstream_length,
+            row.cds_length,
+            row.downstream_length,
+        )
+
+        if boundaries[-1] != len(sequences[sequence_idx]):
+            raise ValueError(
+                "Region lengths do not match the DNA sequence."
+            )
+
+        representations_by_sequence[sequence_idx].append(
+            (int(row.representation_idx), boundaries)
+        )
+
+    sequence_indices = sorted(representations_by_sequence)
+
+    # Only incomplete representations retain their FP32 statistics.
+    pending = {}
+    completed = set()
+
+    for encoded_batch in encoder.iter_encoded_batches(
+        sequences,
+        sequence_indices,
+        batch_size=batch_size,
+        tokenizer_batch_size=tokenizer_batch_size,
+    ):
+        with torch.inference_mode():
+            (
+                representation_ids,
+                expected_tokens,
+                sums,
+                maxima,
+                counts,
+            ) = reduce_encoded_batch(
+                encoded_batch,
+                encoder.tokenizer,
+                sequences,
+                representations_by_sequence,
+            )
+
+            ready_slots = []
+
+            for slot, representation_idx in enumerate(
+                representation_ids
+            ):
+                representation_idx = int(representation_idx)
+
+                if representation_idx in completed:
+                    raise RuntimeError(
+                        "Representation was already completed."
+                    )
+
+                if representation_idx in pending:
+                    (
+                        previous_sums,
+                        previous_maxima,
+                        previous_counts,
+                        previous_total,
+                    ) = pending.pop(representation_idx)
+
+                    if previous_total != expected_tokens[slot]:
+                        raise RuntimeError(
+                            "Inconsistent expected token count."
+                        )
+
+                    sums[slot].add_(previous_sums)
+
+                    maxima[slot] = torch.maximum(
+                        maxima[slot],
+                        previous_maxima,
+                    )
+
+                    counts[slot] += previous_counts
+
+                observed_tokens = counts[slot].sum()
+                total_tokens = expected_tokens[slot]
+
+                if observed_tokens > total_tokens:
+                    raise RuntimeError(
+                        "Too many tokens accumulated."
+                    )
+
+                if observed_tokens == total_tokens:
+                    ready_slots.append(slot)
+                    completed.add(representation_idx)
+
+                else:
+                    # Clone partial statistics to avoid retaining
+                    # the complete batch tensor in GPU memory.
+                    pending[representation_idx] = (
+                        sums[slot].clone(),
+                        maxima[slot].clone(),
+                        counts[slot].copy(),
+                        total_tokens,
+                    )
+
+            result = None
+
+            if ready_slots:
+                ready = np.asarray(
+                    ready_slots,
+                    dtype=np.int64,
+                )
+
+                ready_tensor = torch.as_tensor(
+                    ready,
+                    device=sums.device,
+                    dtype=torch.long,
+                )
+
+                blocks, block_masks = finalize_block_statistics(
+                    sums.index_select(0, ready_tensor),
+                    maxima.index_select(0, ready_tensor),
+                    counts[ready],
+                )
+
+                result = CompressedBatch(
+                    representation_indices=representation_ids[ready],
+                    blocks=blocks,
+                    block_masks=block_masks,
+                )
+
+        # Release contextual embeddings before yielding compressed data.
+        del encoded_batch, sums, maxima
+
+        if result is not None:
+            yield result
+
+    if pending:
+        raise RuntimeError("Incomplete genomic representations.")
+
+    if completed != set(representation_indices):
+        raise RuntimeError("Some representations were not compressed.")
