@@ -182,6 +182,8 @@ def extract_window(
     )
 
 
+
+
 def iter_genomic_windows(
     feature_annotations,
     genomes_dir,
@@ -225,3 +227,104 @@ def iter_genomic_windows(
             )
 
             yield annotation.gene_idx, window
+
+
+def deduplicate_windows(windows):
+    """Deduplicate DNA sequences and biological region configurations.
+
+    DNA sequences are identified by their SHA-256 hash. Representations
+    additionally depend on the boundaries of their biological regions.
+
+    Args:
+        windows: Iterable of (gene_idx, GenomicWindow) pairs.
+
+    Returns:
+        dict: Dictionary containing:
+            - sequences: List of unique DNA sequences.
+            - representations: Table of unique region configurations.
+            - gene_mapping: Mapping from genes to sequence and
+              representation indices.
+    """
+    sequences = []
+    sequence_lookup = {}
+
+    representations = []
+    representation_lookup = {}
+
+    gene_mapping = []
+
+    for gene_idx, window in windows:
+        sequence_hash = sha256(
+            window.sequence.encode("ascii")
+        ).hexdigest()
+
+        if sequence_hash not in sequence_lookup:
+            sequence_lookup[sequence_hash] = len(sequences)
+            sequences.append(window.sequence)
+
+        sequence_idx = sequence_lookup[sequence_hash]
+
+        # Detect a potential hash collision rather than merging
+        # different DNA sequences.
+        if sequences[sequence_idx] != window.sequence:
+            raise RuntimeError("DNA sequence hash collision.")
+
+        representation_key = (
+            sequence_idx,
+            window.upstream_length,
+            window.cds_length,
+            window.downstream_length,
+        )
+
+        if representation_key not in representation_lookup:
+            representation_idx = len(representations)
+
+            representation_lookup[
+                representation_key
+            ] = representation_idx
+
+            representations.append({
+                "representation_idx": representation_idx,
+                "sequence_idx": sequence_idx,
+                "upstream_length": window.upstream_length,
+                "cds_length": window.cds_length,
+                "downstream_length": window.downstream_length,
+            })
+
+        representation_idx = representation_lookup[
+            representation_key
+        ]
+
+        gene_mapping.append({
+            "gene_idx": gene_idx,
+            "sequence_idx": sequence_idx,
+            "representation_idx": representation_idx,
+        })
+
+    representations = pd.DataFrame(
+        representations,
+        columns=[
+            "representation_idx",
+            "sequence_idx",
+            "upstream_length",
+            "cds_length",
+            "downstream_length",
+        ],
+        dtype=np.int32,
+    )
+
+    gene_mapping = pd.DataFrame(
+        gene_mapping,
+        columns=[
+            "gene_idx",
+            "sequence_idx",
+            "representation_idx",
+        ],
+        dtype=np.int32,
+    )
+
+    return {
+        "sequences": sequences,
+        "representations": representations,
+        "gene_mapping": gene_mapping,
+    }
