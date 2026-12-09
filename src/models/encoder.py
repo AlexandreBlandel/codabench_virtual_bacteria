@@ -261,3 +261,80 @@ def collate_chunks(chunks, pad_id):
         torch.from_numpy(input_ids),
         torch.from_numpy(attention_mask),
     )
+
+def _match_value_dtype(attention, module, inputs, output):
+    """Match eager attention probabilities to the value projection."""
+    return output.to(dtype=attention.value.weight.dtype)
+
+
+def _sdpa_forward(
+    attention,
+    original,
+    runner,
+    hidden_states,
+    attention_mask=None,
+    head_mask=None,
+    encoder_hidden_states=None,
+    encoder_attention_mask=None,
+    past_key_value=None,
+    output_attentions=False,
+):
+    """Replace supported frozen self-attention calls with SDPA.
+
+    Unsupported attention configurations retain the original
+    checkpoint implementation.
+    """
+    if (
+        attention.training
+        or head_mask is not None
+        or encoder_hidden_states is not None
+        or past_key_value is not None
+        or output_attentions
+        or attention.is_decoder
+        or attention.position_embedding_type != "rotary"
+        or not runner.inside_sdpa
+    ):
+        return original(
+            hidden_states,
+            attention_mask,
+            head_mask,
+            encoder_hidden_states,
+            encoder_attention_mask,
+            past_key_value,
+            output_attentions,
+        )
+
+    query = attention.query(hidden_states)
+    key = attention.key(hidden_states)
+    value = attention.value(hidden_states)
+
+    query = attention.transpose_for_scores(query)
+    key = attention.transpose_for_scores(key)
+    value = attention.transpose_for_scores(value)
+
+    # Preserve the checkpoint's scaling order before RoPE.
+    query = query * attention.attention_head_size ** -0.5
+
+    query, key = attention.rotary_embeddings(query, key)
+
+    # RoPE may promote query and key to FP32.
+    # SDPA requires a common dtype for Q, K and V.
+    context = F.scaled_dot_product_attention(
+        query.to(value.dtype),
+        key.to(value.dtype),
+        value,
+        attn_mask=runner.key_mask,
+        dropout_p=0.0,
+        is_causal=False,
+        scale=1.0,
+    )
+
+    context = context.transpose(1, 2).contiguous()
+
+    return (
+        context.view(
+            *context.shape[:2],
+            attention.all_head_size,
+        ),
+    )
+
