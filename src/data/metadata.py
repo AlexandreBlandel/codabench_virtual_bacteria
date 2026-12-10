@@ -242,3 +242,229 @@ def transform_numeric_column(series, apply_log=False):
         )
 
     return values
+
+
+class MetadataPreprocessor:
+    """Fit and apply leakage-aware metadata preprocessing.
+
+    Numerical statistics and categorical vocabularies are estimated
+    using one metadata row per authorized training run.
+
+    The fitted preprocessing parameters remain fixed during inference.
+    """
+
+    def __init__(self, min_category_count=5):
+        """Initialize the metadata preprocessor.
+
+        Args:
+            min_category_count (int): Minimum training-run frequency
+                for retaining categories in high-cardinality columns.
+        """
+        if (
+            not isinstance(min_category_count, (int, np.integer))
+            or min_category_count < 1
+        ):
+            raise ValueError(
+                "Minimum category count must be a positive integer."
+            )
+
+        self.min_category_count = int(
+            min_category_count
+        )
+
+        self._fitted = False
+
+    @staticmethod
+    def _validate_conditions(indexed_conditions):
+        """Validate the metadata schema and unique run identifiers."""
+        required_columns = (
+            ("run_idx",)
+            + NUMERIC_COLUMNS
+            + ALL_CATEGORICAL_COLUMNS
+        )
+
+        missing_columns = [
+            column
+            for column in required_columns
+            if column not in indexed_conditions.columns
+        ]
+
+        if missing_columns:
+            raise ValueError(
+                f"Missing metadata columns: {missing_columns}"
+            )
+
+        run_indices = indexed_conditions["run_idx"]
+
+        if (
+            run_indices.isna().any()
+            or run_indices.duplicated().any()
+            or not pd.api.types.is_integer_dtype(
+                run_indices.dtype
+            )
+            or (run_indices < 0).any()
+        ):
+            raise ValueError(
+                "Invalid or duplicate metadata run indices."
+            )
+
+    def fit(self, indexed_conditions, fit_run_indices):
+        """Learn metadata preprocessing parameters from training runs.
+
+        Args:
+            indexed_conditions (pd.DataFrame): Indexed metadata table.
+            fit_run_indices (array-like): Run indices occurring in the
+                observations authorized for model fitting.
+
+        Returns:
+            MetadataPreprocessor: Fitted preprocessor.
+
+        Raises:
+            ValueError: If the training run selection is invalid.
+        """
+        self._validate_conditions(
+            indexed_conditions
+        )
+
+        fit_run_indices = np.asarray(
+            fit_run_indices
+        )
+
+        if (
+            fit_run_indices.ndim != 1
+            or len(fit_run_indices) == 0
+            or not np.issubdtype(
+                fit_run_indices.dtype,
+                np.integer,
+            )
+        ):
+            raise ValueError(
+                "Training run indices must be a non-empty "
+                "one-dimensional integer array."
+            )
+
+        fit_run_indices = np.unique(
+            fit_run_indices
+        )
+
+        training_conditions = indexed_conditions[
+            indexed_conditions["run_idx"].isin(
+                fit_run_indices
+            )
+        ]
+
+        if len(training_conditions) != len(
+            fit_run_indices
+        ):
+            raise ValueError(
+                "Some training runs have no metadata row."
+            )
+
+        numeric_means = np.zeros(
+            len(NUMERIC_COLUMNS),
+            dtype=np.float64,
+        )
+
+        numeric_scales = np.ones(
+            len(NUMERIC_COLUMNS),
+            dtype=np.float64,
+        )
+
+        numeric_available = np.zeros(
+            len(NUMERIC_COLUMNS),
+            dtype=np.bool_,
+        )
+
+        for j, column in enumerate(NUMERIC_COLUMNS):
+            values = transform_numeric_column(
+                training_conditions[column],
+                apply_log=column in LOG_NUMERIC_COLUMNS,
+            )
+
+            observed = values[~np.isnan(values)]
+
+            # No normalization can be estimated without
+            # observed training values.
+            if len(observed) == 0:
+                continue
+
+            mean = observed.mean()
+            scale = observed.std(ddof=0)
+
+            numeric_means[j] = mean
+
+            # Constant columns use unit scale.
+            numeric_scales[j] = (
+                scale if scale > 1e-8 else 1.0
+            )
+
+            numeric_available[j] = True
+
+        category_vocabularies = {}
+
+        category_sizes = []
+
+        for column in CATEGORICAL_COLUMNS:
+            categories = normalize_categories(
+                training_conditions[column]
+            )
+
+            counts = categories.value_counts(
+                dropna=True
+            )
+
+            min_count = (
+                self.min_category_count
+                if column in RARE_CATEGORY_COLUMNS
+                else 1
+            )
+
+            vocabulary = {}
+            next_id = FIRST_CATEGORY_ID
+
+            # Sorted categories make the encoding deterministic.
+            for category in sorted(counts.index):
+                if counts[category] < min_count:
+                    vocabulary[category] = RARE_ID
+
+                else:
+                    vocabulary[category] = next_id
+                    next_id += 1
+
+            category_vocabularies[column] = (
+                vocabulary
+            )
+
+            category_sizes.append(next_id)
+
+        for column in BINARY_COLUMNS:
+            # Validate binary values observed during fitting.
+            encode_binary(
+                training_conditions[column]
+            )
+
+            category_sizes.append(3)
+
+        self.numeric_means_ = numeric_means
+        self.numeric_scales_ = numeric_scales
+
+        self.numeric_available_ = (
+            numeric_available
+        )
+
+        self.category_vocabularies_ = (
+            category_vocabularies
+        )
+
+        self.category_sizes_ = tuple(
+            category_sizes
+        )
+
+        self.fit_run_indices_ = (
+            fit_run_indices.copy()
+        )
+
+        self._fitted = True
+
+        return self
+
