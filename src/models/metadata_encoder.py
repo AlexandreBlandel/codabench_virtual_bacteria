@@ -176,3 +176,199 @@ class NumericMetadataEncoder(nn.Module):
         )
 
         return tokens
+
+
+class CategoricalMetadataEncoder(nn.Module):
+    """Encode categorical metadata using independent embedding tables.
+
+    During training, ordinary and rare categories may be replaced
+    with the unknown category to improve robustness to unseen
+    experimental conditions.
+    """
+
+    def __init__(
+        self,
+        category_sizes,
+        d_model=DEFAULT_D_MODEL,
+        categorical_dropout=DEFAULT_CATEGORICAL_DROPOUT,
+    ):
+        """Initialize categorical metadata embeddings.
+
+        Args:
+            category_sizes (Sequence[int]): Vocabulary cardinality
+                for each categorical feature, including binary ones.
+            d_model (int): Output token dimension.
+            categorical_dropout (float): Probability of replacing an
+                eligible category with the unknown category.
+        """
+        super().__init__()
+
+        category_sizes = tuple(category_sizes)
+
+        if len(category_sizes) != N_CATEGORICAL_FEATURES:
+            raise ValueError(
+                "Unexpected number of categorical features."
+            )
+
+        if (
+            not isinstance(d_model, Integral)
+            or isinstance(d_model, bool)
+            or d_model <= 0
+        ):
+            raise ValueError(
+                "Token dimension must be a positive integer."
+            )
+
+        if not 0.0 <= categorical_dropout <= 1.0:
+            raise ValueError(
+                "Categorical dropout must be between zero and one."
+            )
+
+        for j, size in enumerate(category_sizes):
+            if (
+                not isinstance(size, Integral)
+                or isinstance(size, bool)
+            ):
+                raise ValueError(
+                    "Vocabulary cardinalities must be integers."
+                )
+
+            if j < N_ORDINARY_CATEGORICAL_FEATURES:
+                if size < FIRST_CATEGORY_ID:
+                    raise ValueError(
+                        "Categorical vocabulary must include "
+                        "all reserved categories."
+                    )
+
+            elif size != 3:
+                raise ValueError(
+                    "Binary metadata must have cardinality three."
+                )
+
+        self.category_sizes = tuple(
+            map(int, category_sizes)
+        )
+
+        self.d_model = int(d_model)
+
+        self.categorical_dropout = float(
+            categorical_dropout
+        )
+
+        self.embeddings = nn.ModuleList([
+            nn.Embedding(
+                num_embeddings=size,
+                embedding_dim=self.d_model,
+            )
+            for size in self.category_sizes
+        ])
+
+        self.reset_parameters()
+
+    def reset_parameters(self):
+        """Initialize categorical embedding tables."""
+        std = self.d_model ** -0.5
+
+        for embedding in self.embeddings:
+            nn.init.normal_(
+                embedding.weight,
+                mean=0.0,
+                std=std,
+            )
+
+    def apply_dropout(self, categorical):
+        """Randomly replace eligible categories with UNKNOWN_ID.
+
+        Missing, non-applicable and already unknown categories
+        are preserved. Binary variables are never modified.
+
+        Args:
+            categorical (torch.Tensor): Categorical feature IDs.
+
+        Returns:
+            torch.Tensor: Original or randomly corrupted category IDs.
+        """
+        if (
+            not self.training
+            or self.categorical_dropout == 0.0
+        ):
+            return categorical
+
+        ordinary = categorical[
+            :, :N_ORDINARY_CATEGORICAL_FEATURES
+        ]
+
+        binary = categorical[
+            :, N_ORDINARY_CATEGORICAL_FEATURES:
+        ]
+
+        eligible = (
+            (ordinary >= FIRST_CATEGORY_ID)
+            | (ordinary == RARE_ID)
+        )
+
+        random_values = torch.rand(
+            ordinary.shape,
+            device=ordinary.device,
+        )
+
+        replace = (
+            eligible
+            & (
+                random_values
+                < self.categorical_dropout
+            )
+        )
+
+        corrupted = torch.where(
+            replace,
+            UNKNOWN_ID,
+            ordinary,
+        )
+
+        return torch.cat(
+            (corrupted, binary),
+            dim=1,
+        )
+
+    def forward(self, categorical):
+        """Encode categorical and binary feature IDs.
+
+        Args:
+            categorical (torch.Tensor): Integer category IDs of
+                shape (batch_size, n_categorical_features).
+
+        Returns:
+            torch.Tensor: Categorical feature tokens of shape
+                (batch_size, n_categorical_features, d_model).
+
+        Raises:
+            ValueError: If the input shape or dtype is invalid.
+        """
+        if (
+            categorical.ndim != 2
+            or categorical.shape[1]
+            != N_CATEGORICAL_FEATURES
+        ):
+            raise ValueError(
+                "Invalid categorical metadata shape."
+            )
+
+        if categorical.dtype != torch.long:
+            raise ValueError(
+                "Categorical metadata must use torch.long."
+            )
+
+        categorical = self.apply_dropout(
+            categorical
+        )
+
+        tokens = [
+            embedding(categorical[:, j])
+            for j, embedding in enumerate(
+                self.embeddings
+            )
+        ]
+
+        return torch.stack(tokens, dim=1)
+
