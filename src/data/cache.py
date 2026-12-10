@@ -551,3 +551,201 @@ class BiologicalCache:
 
     def __exit__(self, exc_type, exc_value, traceback):
         self.close()
+    
+    def _write_shard(self, indices, blocks, masks):
+        """Write and publish an immutable cache shard.
+        A temporary directory prevents partially written shards
+        from being registered as completed cache entries.
+        """
+        destination = self.root / (
+            f"shard_{len(self._shards):08d}"
+        )
+
+        if destination.exists():
+            raise FileExistsError(destination)
+
+        temporary = Path(
+            tempfile.mkdtemp(
+                prefix=".pending-",
+                dir=self.root,
+            )
+        )
+
+        try:
+            np.save(
+                temporary / "representation_indices.npy",
+                indices,
+                allow_pickle=False,
+            )
+
+            np.save(
+                temporary / "embeddings.npy",
+                blocks,
+                allow_pickle=False,
+            )
+
+            np.save(
+                temporary / "block_masks.npy",
+                masks,
+                allow_pickle=False,
+            )
+
+            # Publish the complete shard in a single rename.
+            temporary.rename(destination)
+
+        finally:
+            shutil.rmtree(
+                temporary,
+                ignore_errors=True,
+            )
+
+        self._register_shard(destination)
+
+    def append(self, compressed_batches):
+        """Append new compressed representations to the cache.
+
+        Incoming batches are accumulated in a bounded buffer and
+        written as immutable shards. Existing representations are
+        never overwritten.
+
+        Args:
+            compressed_batches (Iterable[CompressedBatch]):
+                Streaming output of iter_biological_pooling.
+
+        Returns:
+            int: Number of newly cached representations.
+
+        Raises:
+            ValueError: If batches are invalid or contain duplicate
+                or already cached representation indices.
+        """
+        index_buffer = np.empty(
+            self.shard_size,
+            dtype=np.int32,
+        )
+
+        block_buffer = np.empty(
+            (self.shard_size, N_BLOCKS, BLOCK_DIM),
+            dtype=np.float16,
+        )
+
+        mask_buffer = np.empty(
+            (self.shard_size, N_BLOCKS),
+            dtype=np.bool_,
+        )
+
+        buffered_ids = set()
+
+        filled = 0
+        n_written = 0
+
+        for batch in compressed_batches:
+            indices = self._validate_indices(
+                batch.representation_indices
+            )
+
+            n_rows = len(indices)
+
+            if n_rows == 0:
+                continue
+
+            blocks = batch.blocks.detach().numpy()
+            masks = batch.block_masks.detach().numpy()
+
+            if (
+                blocks.shape != (n_rows, N_BLOCKS, BLOCK_DIM)
+                or blocks.dtype != np.float16
+            ):
+                raise ValueError(
+                    "Invalid compressed embedding shape or dtype."
+                )
+
+            if (
+                masks.shape != (n_rows, N_BLOCKS)
+                or masks.dtype != np.bool_
+            ):
+                raise ValueError(
+                    "Invalid compressed mask shape or dtype."
+                )
+
+            if not np.isfinite(blocks).all():
+                raise ValueError(
+                    "Non-finite compressed embeddings."
+                )
+
+            if not masks.any(axis=1).all():
+                raise ValueError(
+                    "Representations must contain a valid block."
+                )
+
+            if np.any(blocks[~masks] != 0):
+                raise ValueError(
+                    "Invalid blocks must contain only zeros."
+                )
+
+            if len(np.unique(indices)) != n_rows:
+                raise ValueError(
+                    "Duplicate indices within compressed batch."
+                )
+
+            if np.any(self._shard_by_rep[indices] >= 0):
+                raise ValueError(
+                    "Some representations are already cached."
+                )
+
+            if any(
+                int(index) in buffered_ids
+                for index in indices
+            ):
+                raise ValueError(
+                    "Duplicate indices in pending shard."
+                )
+
+            cursor = 0
+
+            while cursor < n_rows:
+                available = self.shard_size - filled
+
+                take = min(
+                    available,
+                    n_rows - cursor,
+                )
+
+                source = slice(cursor, cursor + take)
+
+                target = slice(filled, filled + take)
+
+                index_buffer[target] = indices[source]
+                block_buffer[target] = blocks[source]
+                mask_buffer[target] = masks[source]
+
+                buffered_ids.update(
+                    map(int, indices[source])
+                )
+
+                filled += take
+                cursor += take
+
+                if filled == self.shard_size:
+                    self._write_shard(
+                        index_buffer,
+                        block_buffer,
+                        mask_buffer,
+                    )
+
+                    n_written += filled
+
+                    filled = 0
+                    buffered_ids.clear()
+
+        # Publish the final partially filled shard.
+        if filled:
+            self._write_shard(
+                index_buffer[:filled],
+                block_buffer[:filled],
+                mask_buffer[:filled],
+            )
+
+            n_written += filled
+
+        return n_written
