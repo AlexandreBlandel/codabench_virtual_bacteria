@@ -372,3 +372,96 @@ class CategoricalMetadataEncoder(nn.Module):
 
         return torch.stack(tokens, dim=1)
 
+
+class MetadataEncoder(nn.Module):
+    """Encode experimental metadata as a sequence of feature tokens.
+
+    Numerical tokens appear first, followed by ordinary categorical
+    tokens and binary tokens, following the preprocessing schema.
+    """
+
+    def __init__(
+        self,
+        category_sizes,
+        d_model=DEFAULT_D_MODEL,
+        categorical_dropout=DEFAULT_CATEGORICAL_DROPOUT,
+    ):
+        """Initialize the complete metadata encoder.
+
+        Args:
+            category_sizes (Sequence[int]): Vocabulary cardinalities
+                produced by MetadataPreprocessor.
+            d_model (int): Common feature token dimension.
+            categorical_dropout (float): Training-time probability
+                of replacing eligible categories with UNKNOWN_ID.
+        """
+        super().__init__()
+
+        self.numeric_encoder = NumericMetadataEncoder(
+            d_model=d_model,
+        )
+
+        self.categorical_encoder = (
+            CategoricalMetadataEncoder(
+                category_sizes=category_sizes,
+                d_model=d_model,
+                categorical_dropout=categorical_dropout,
+            )
+        )
+
+        self.d_model = int(d_model)
+
+        self.n_tokens = N_METADATA_TOKENS
+
+    def forward(
+        self,
+        numeric,
+        numeric_mask,
+        categorical,
+    ):
+        """Encode preprocessed experimental metadata.
+
+        Args:
+            numeric (torch.Tensor): Standardized numerical values.
+            numeric_mask (torch.Tensor): Numerical availability masks.
+            categorical (torch.Tensor): Categorical feature IDs.
+
+        Returns:
+            torch.Tensor: Metadata tokens of shape
+                (batch_size, n_metadata_tokens, d_model).
+
+        Raises:
+            ValueError: If input batch dimensions do not match.
+        """
+        if (
+            numeric.ndim != 2
+            or categorical.ndim != 2
+        ):
+            raise ValueError(
+                "Metadata inputs must be two-dimensional."
+            )
+
+        if numeric.shape[0] != categorical.shape[0]:
+            raise ValueError(
+                "Numerical and categorical batch sizes "
+                "must match."
+            )
+
+        numeric_tokens = self.numeric_encoder(
+            numeric,
+            numeric_mask,
+        )
+
+        categorical_tokens = (
+            self.categorical_encoder(
+                categorical
+            )
+        )
+
+        return torch.cat(
+            (
+                numeric_tokens,
+                categorical_tokens,
+            ),
+            dim=1,
+        )
