@@ -130,3 +130,115 @@ def masked_attention_pool(blocks, block_masks, query):
         ).squeeze(1)
 
     return pooled, attention_weights
+
+
+class GenomicAttentionPool(nn.Module):
+    """Convert fixed biological blocks into trainable genomic embeddings.
+
+    A shared attention query selects relevant block information
+    independently of experimental conditions. The weighted block
+    representation is then projected into the genomic embedding space.
+    """
+
+    def __init__(
+        self,
+        output_dim=DEFAULT_GENOMIC_DIM,
+    ):
+        """Initialize trainable genomic attention pooling.
+
+        Args:
+            output_dim (int): Dimension of the genomic embedding.
+        """
+        super().__init__()
+
+        if (
+            not isinstance(output_dim, Integral)
+            or isinstance(output_dim, bool)
+            or output_dim <= 0
+        ):
+            raise ValueError(
+                "Genomic embedding dimension must "
+                "be a positive integer."
+            )
+
+        self.n_blocks = N_BLOCKS
+        self.block_dim = BLOCK_DIM
+        self.output_dim = int(output_dim)
+
+        # A zero query initially gives uniform attention
+        # over all valid biological blocks.
+        self.query = nn.Parameter(
+            torch.zeros(self.block_dim)
+        )
+
+        self.projection = nn.Linear(
+            self.block_dim,
+            self.output_dim,
+        )
+
+    def forward(
+        self,
+        blocks,
+        block_masks,
+        return_attention=False,
+    ):
+        """Compute genomic embeddings from compressed biological blocks.
+
+        Args:
+            blocks (torch.Tensor): Fixed genomic block embeddings
+                of shape (batch_size, n_blocks, block_dim).
+            block_masks (torch.Tensor): Boolean block validity masks
+                of shape (batch_size, n_blocks).
+            return_attention (bool): Whether to return attention
+                weights alongside genomic embeddings.
+
+        Returns:
+            torch.Tensor or tuple[torch.Tensor, torch.Tensor]:
+                Genomic embeddings of shape
+                (batch_size, output_dim), optionally accompanied
+                by FP32 attention weights of shape
+                (batch_size, n_blocks).
+
+        Raises:
+            ValueError: If genomic block dimensions are invalid.
+        """
+        if (
+            blocks.ndim != 3
+            or blocks.shape[1] != self.n_blocks
+            or blocks.shape[2] != self.block_dim
+        ):
+            raise ValueError(
+                "Unexpected compressed genomic block shape."
+            )
+
+        pooled, attention_weights = (
+            masked_attention_pool(
+                blocks,
+                block_masks,
+                self.query,
+            )
+        )
+
+        genomic_embeddings = self.projection(
+            pooled.to(
+                dtype=self.projection.weight.dtype
+            )
+        )
+
+        # Fully masked representations must remain zero,
+        # including after the biased linear projection.
+        genomic_embeddings = genomic_embeddings.masked_fill(
+            ~block_masks.any(
+                dim=1,
+                keepdim=True,
+            ),
+            0.0,
+        )
+
+        if return_attention:
+            return (
+                genomic_embeddings,
+                attention_weights,
+            )
+
+        return genomic_embeddings
