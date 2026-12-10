@@ -468,3 +468,158 @@ class MetadataPreprocessor:
 
         return self
 
+
+    def _check_fitted(self):
+        """Ensure that preprocessing parameters are available."""
+        if not self._fitted:
+            raise RuntimeError(
+                "MetadataPreprocessor must be fitted first."
+            )
+
+    def _transform_numeric(self, indexed_conditions):
+        """Transform numerical metadata and availability masks."""
+        n_runs = len(indexed_conditions)
+
+        numeric = np.zeros(
+            (n_runs, len(NUMERIC_COLUMNS)),
+            dtype=np.float32,
+        )
+
+        numeric_mask = np.zeros(
+            (n_runs, len(NUMERIC_COLUMNS)),
+            dtype=np.bool_,
+        )
+
+        for j, column in enumerate(NUMERIC_COLUMNS):
+            values = transform_numeric_column(
+                indexed_conditions[column],
+                apply_log=column in LOG_NUMERIC_COLUMNS,
+            )
+
+            if not self.numeric_available_[j]:
+                continue
+
+            observed = ~np.isnan(values)
+
+            numeric_mask[:, j] = observed
+
+            numeric[observed, j] = (
+                values[observed]
+                - self.numeric_means_[j]
+            ) / self.numeric_scales_[j]
+
+        if not np.isfinite(numeric).all():
+            raise ValueError(
+                "Non-finite standardized metadata."
+            )
+
+        return numeric, numeric_mask
+
+    def _transform_categorical(self, indexed_conditions):
+        """Transform categorical and binary metadata."""
+        n_runs = len(indexed_conditions)
+
+        categorical = np.empty(
+            (n_runs, len(ALL_CATEGORICAL_COLUMNS)),
+            dtype=np.int64,
+        )
+
+        has_perturbation = encode_binary(
+            indexed_conditions["has_perturbation"]
+        )
+
+        for j, column in enumerate(CATEGORICAL_COLUMNS):
+            categories = normalize_categories(
+                indexed_conditions[column]
+            )
+
+            vocabulary = (
+                self.category_vocabularies_[column]
+            )
+
+            encoded = categories.map(
+                vocabulary
+            ).fillna(
+                UNKNOWN_ID
+            ).to_numpy(dtype=np.int64)
+
+            missing = categories.isna().to_numpy()
+
+            encoded[missing] = MISSING_ID
+
+            if column in PERTURBATION_COLUMNS:
+                not_applicable = (
+                    missing
+                    & (
+                        has_perturbation
+                        == BINARY_FALSE_ID
+                    )
+                )
+
+                # Preserve explicitly reported perturbation labels
+                # even when the binary flag is inconsistent.
+                encoded[not_applicable] = (
+                    NOT_APPLICABLE_ID
+                )
+
+            categorical[:, j] = encoded
+
+        offset = len(CATEGORICAL_COLUMNS)
+
+        for j, column in enumerate(BINARY_COLUMNS):
+            if column == "has_perturbation":
+                encoded = has_perturbation
+
+            else:
+                encoded = encode_binary(
+                    indexed_conditions[column]
+                )
+
+            categorical[:, offset + j] = encoded
+
+        return categorical
+
+    def transform(self, indexed_conditions):
+        """Apply fitted preprocessing to experimental metadata.
+
+        The original row order is preserved. No preprocessing
+        statistics or vocabularies are modified.
+
+        Args:
+            indexed_conditions (pd.DataFrame): Indexed metadata
+                for training or unseen experimental runs.
+
+        Returns:
+            MetadataArrays: Numerical values, numerical masks,
+                categorical indices and corresponding run IDs.
+
+        Raises:
+            RuntimeError: If the preprocessor has not been fitted.
+        """
+        self._check_fitted()
+
+        self._validate_conditions(
+            indexed_conditions
+        )
+
+        numeric, numeric_mask = (
+            self._transform_numeric(
+                indexed_conditions
+            )
+        )
+
+        categorical = self._transform_categorical(
+            indexed_conditions
+        )
+
+        return MetadataArrays(
+            run_indices=indexed_conditions[
+                "run_idx"
+            ].to_numpy(
+                dtype=np.int32,
+                copy=True,
+            ),
+            numeric=numeric,
+            numeric_mask=numeric_mask,
+            categorical=categorical,
+        )
