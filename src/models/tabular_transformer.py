@@ -302,3 +302,124 @@ class FusionTokenizer(nn.Module):
             fingerprint_tokens,
             metadata_tokens,
         )
+
+class TabularTransformerEncoder(nn.Module):
+    """Model interactions between heterogeneous feature tokens.
+
+    Independent pre-normalized transformer layers process the
+    complete token sequence. A final layer normalization is applied
+    before extracting the CLS representation.
+    """
+
+    def __init__(
+        self,
+        d_model=DEFAULT_D_MODEL,
+        n_heads=DEFAULT_N_HEADS,
+        n_layers=DEFAULT_N_LAYERS,
+        feedforward_dim=DEFAULT_FEEDFORWARD_DIM,
+        dropout=DEFAULT_TRANSFORMER_DROPOUT,
+    ):
+        """Initialize the transformer encoder.
+
+        Args:
+            d_model (int): Common token dimension.
+            n_heads (int): Number of attention heads.
+            n_layers (int): Number of transformer layers.
+            feedforward_dim (int): Hidden feed-forward dimension.
+            dropout (float): Transformer dropout probability.
+        """
+        super().__init__()
+
+        dimensions = {
+            "d_model": d_model,
+            "n_heads": n_heads,
+            "n_layers": n_layers,
+            "feedforward_dim": feedforward_dim,
+        }
+
+        for name, value in dimensions.items():
+            validate_positive_integer(value, name)
+
+        if d_model % n_heads != 0:
+            raise ValueError(
+                "Token dimension must be divisible "
+                "by the number of attention heads."
+            )
+
+        if not 0.0 <= dropout < 1.0:
+            raise ValueError(
+                "Transformer dropout must be in [0, 1)."
+            )
+
+        self.d_model = int(d_model)
+        self.n_heads = int(n_heads)
+        self.n_layers = int(n_layers)
+
+        # Initialize each layer independently rather than
+        # cloning one identically initialized encoder layer.
+        self.layers = nn.ModuleList([
+            nn.TransformerEncoderLayer(
+                d_model=self.d_model,
+                nhead=self.n_heads,
+                dim_feedforward=int(feedforward_dim),
+                dropout=float(dropout),
+                activation="gelu",
+                batch_first=True,
+                norm_first=True,
+            )
+            for _ in range(self.n_layers)
+        ])
+
+        self.output_norm = nn.LayerNorm(
+            self.d_model
+        )
+
+    def encode_tokens(self, tokens):
+        """Contextualize all feature tokens.
+
+        Args:
+            tokens (torch.Tensor): Input feature tokens of shape
+                (batch_size, n_tokens, d_model).
+
+        Returns:
+            torch.Tensor: Contextualized feature tokens with
+                the same shape as the input.
+        """
+        if (
+            tokens.ndim != 3
+            or tokens.shape[1] == 0
+            or tokens.shape[2] != self.d_model
+        ):
+            raise ValueError(
+                "Invalid transformer input shape."
+            )
+
+        if not tokens.is_floating_point():
+            raise ValueError(
+                "Transformer tokens must be floating-point."
+            )
+
+        hidden = tokens
+
+        for layer in self.layers:
+            hidden = layer(hidden)
+
+        return self.output_norm(hidden)
+
+    def forward(self, tokens):
+        """Return the contextualized CLS token.
+
+        Args:
+            tokens (torch.Tensor): Input feature tokens with
+                the CLS token at position zero.
+
+        Returns:
+            torch.Tensor: Fused representations of shape
+                (batch_size, d_model).
+        """
+        hidden = self.encode_tokens(
+            tokens
+        )
+
+        return hidden[:, 0, :]
+
