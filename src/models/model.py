@@ -124,3 +124,113 @@ class GeneExpressionModel(nn.Module):
             initial_dispersion=initial_dispersion,
             min_dispersion=min_dispersion,
         )
+
+
+    def encode_genomic(
+        self,
+        genomic_blocks,
+        genomic_block_masks,
+    ):
+        """Encode unique genomic representations.
+
+        Pooled genomic embeddings are shared by the target branch
+        and the transcriptomic fingerprint encoder. Fusion tokens
+        are projected once per genomic representation.
+
+        Args:
+            genomic_blocks (torch.Tensor): Cached genomic blocks
+                of shape (n_genomic, 16, 1024).
+            genomic_block_masks (torch.Tensor): Boolean validity
+                masks of shape (n_genomic, 16).
+
+        Returns:
+            tuple[torch.Tensor, torch.Tensor]:
+                Pooled genomic embeddings of shape
+                (n_genomic, genomic_dim), and genomic fusion
+                tokens of shape (n_genomic, d_model).
+        """
+        genomic_embeddings = self.genomic_pool(
+            genomic_blocks,
+            genomic_block_masks,
+        )
+
+        genomic_tokens = (
+            self.transformer.tokenizer.encode_genomic(
+                genomic_embeddings
+            )
+        )
+
+        return genomic_embeddings, genomic_tokens
+
+    def encode_runs(
+        self,
+        genomic_embeddings,
+        numeric,
+        numeric_mask,
+        categorical,
+        fingerprint_gene_indices,
+        fingerprint_run_indices,
+        fingerprint_expression,
+    ):
+        """Encode unique transcriptomic and experimental contexts.
+
+        Each context corresponds to a shared set of authorized
+        transcriptomic observations and its experimental metadata.
+
+        Empty observation sets are supported through the learned
+        missing fingerprint and its availability indicator.
+
+        Args:
+            genomic_embeddings (torch.Tensor): Pooled genomic
+                embeddings of shape (n_genomic, genomic_dim).
+            numeric (torch.Tensor): Numerical metadata of shape
+                (n_runs, 4).
+            numeric_mask (torch.Tensor): Boolean numerical
+                metadata masks of shape (n_runs, 4).
+            categorical (torch.Tensor): Categorical metadata
+                indices of shape (n_runs, 11).
+            fingerprint_gene_indices (torch.Tensor): Local genomic
+                indices of shape (n_fingerprint_observations,).
+            fingerprint_run_indices (torch.Tensor): Local context
+                indices of shape (n_fingerprint_observations,).
+            fingerprint_expression (torch.Tensor): Normalized
+                expression values of shape
+                (n_fingerprint_observations,).
+
+        Returns:
+            tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+                Fingerprint fusion tokens of shape
+                (n_runs, d_model), metadata tokens of shape
+                (n_runs, 15, d_model), and boolean fingerprint
+                availability of shape (n_runs,).
+        """
+        metadata_tokens = self.metadata_encoder(
+            numeric,
+            numeric_mask,
+            categorical,
+        )
+
+        n_runs = metadata_tokens.shape[0]
+
+        fingerprints, fingerprint_available = (
+            self.deep_sets(
+                genomic_embeddings,
+                fingerprint_gene_indices,
+                fingerprint_run_indices,
+                fingerprint_expression,
+                n_runs=n_runs,
+            )
+        )
+
+        fingerprint_tokens = (
+            self.transformer.tokenizer.encode_fingerprint(
+                fingerprints,
+                fingerprint_available,
+            )
+        )
+
+        return (
+            fingerprint_tokens,
+            metadata_tokens,
+            fingerprint_available,
+        )
