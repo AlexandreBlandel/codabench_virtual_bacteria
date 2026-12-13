@@ -136,3 +136,129 @@ class BatchConfig:
                 "The random seed must be a "
                 "non-negative integer."
             )
+
+
+@dataclass(frozen=True)
+class ObservationTable:
+    """Compact training observations sorted by run and gene.
+
+    Row indices are local to this table. Gene, representation and
+    run identifiers remain global identifiers.
+
+    Run offsets delimit contiguous experiment-specific row ranges.
+    """
+
+    gene_indices: np.ndarray
+    run_indices: np.ndarray
+    representation_indices: np.ndarray
+
+    readcounts: np.ndarray
+    log_length_ratio: np.ndarray
+    log_size_factor: np.ndarray
+
+    run_ids: np.ndarray
+    run_offsets: np.ndarray
+
+    def __len__(self):
+        return len(self.readcounts)
+
+    @property
+    def n_runs(self):
+        return len(self.run_ids)
+
+    def rows_for_run(self, run_position):
+        """Return the local row interval for an experiment."""
+        if not 0 <= run_position < self.n_runs:
+            raise IndexError(
+                "Run position is out of bounds."
+            )
+
+        start = int(
+            self.run_offsets[run_position]
+        )
+
+        stop = int(
+            self.run_offsets[run_position + 1]
+        )
+
+        return start, stop
+
+
+def as_nonnegative_int32(values, name):
+    """Validate and convert non-negative integer-valued data.
+
+    Compact int32 storage is sufficient for the competition
+    identifiers and observed read count range.
+
+    Args:
+        values (array-like): One-dimensional numeric values.
+        name (str): Field name used in validation errors.
+
+    Returns:
+        np.ndarray: Validated int32 values.
+    """
+    values = np.asarray(values)
+
+    if values.ndim != 1:
+        raise ValueError(
+            f"{name} must be one-dimensional."
+        )
+
+    if values.dtype.kind not in "iuf":
+        raise ValueError(
+            f"{name} must contain numeric values."
+        )
+
+    if values.dtype.kind == "f":
+        if not np.isfinite(values).all():
+            raise ValueError(
+                f"{name} contains non-finite values."
+            )
+
+        if not np.equal(
+            values,
+            np.floor(values),
+        ).all():
+            raise ValueError(
+                f"{name} must contain integer values."
+            )
+
+    if values.size and (
+        float(values.min()) < 0
+        or float(values.max()) > INT32_MAX
+    ):
+        raise ValueError(
+            f"{name} is outside the non-negative "
+            "int32 range."
+        )
+
+    return values.astype(
+        np.int32,
+        copy=False,
+    )
+
+
+def as_finite_float32(values, name):
+    """Convert numerical offsets to finite FP32 arrays."""
+    values = np.asarray(values)
+
+    if (
+        values.ndim != 1
+        or values.dtype.kind not in "iuf"
+    ):
+        raise ValueError(
+            f"{name} must be one-dimensional "
+            "and numeric."
+        )
+
+    values = values.astype(
+        np.float32,
+        copy=False,
+    )
+
+    if not np.isfinite(values).all():
+        raise ValueError(
+            f"{name} contains non-finite values."
+        )
+
+    return values
