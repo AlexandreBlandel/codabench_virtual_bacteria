@@ -262,3 +262,175 @@ def as_finite_float32(values, name):
         )
 
     return values
+
+
+def build_gene_representation_lookup(gene_mapping):
+    """Build a dense lookup from global gene to representation IDs.
+
+    Gene identifiers originate from the globally indexed feature
+    annotations. Multiple genes may share a genomic representation.
+
+    Unmapped gene identifiers receive the sentinel value -1.
+    """
+    gene_indices = as_nonnegative_int32(
+        gene_mapping["gene_idx"],
+        "Mapping gene indices",
+    )
+
+    representation_indices = (
+        as_nonnegative_int32(
+            gene_mapping["representation_idx"],
+            "Mapping representation indices",
+        )
+    )
+
+    if len(gene_indices) == 0:
+        raise ValueError(
+            "Gene representation mapping cannot be empty."
+        )
+
+    if len(np.unique(gene_indices)) != len(gene_indices):
+        raise ValueError(
+            "Gene representation mapping contains "
+            "duplicate gene identifiers."
+        )
+
+    lookup = np.full(
+        int(gene_indices.max()) + 1,
+        -1,
+        dtype=np.int32,
+    )
+
+    lookup[gene_indices] = representation_indices
+
+    return lookup
+
+
+def build_observation_table(
+    indexed_observations,
+    gene_mapping,
+):
+    """Prepare compact training observations for repeated batching.
+
+    Input observations must already belong to the authorized
+    training partition and the selected genomic representation pool.
+
+    Observations are sorted by run and gene, enabling contiguous
+    experiment-level access without repeated DataFrame operations.
+
+    Args:
+        indexed_observations (pd.DataFrame): Training observations
+            containing global gene and run indices, raw read counts
+            and technical offsets.
+        gene_mapping (pd.DataFrame): Mapping from global gene IDs
+            to cached genomic representation IDs.
+
+    Returns:
+        ObservationTable: Compact sorted training arrays.
+    """
+    if len(indexed_observations) == 0:
+        raise ValueError(
+            "Training observations cannot be empty."
+        )
+
+    gene_indices = as_nonnegative_int32(
+        indexed_observations["gene_idx"],
+        "Observation gene indices",
+    )
+
+    run_indices = as_nonnegative_int32(
+        indexed_observations["run_idx"],
+        "Observation run indices",
+    )
+
+    readcounts = as_nonnegative_int32(
+        indexed_observations["readcount"],
+        "Observed read counts",
+    )
+
+    log_length_ratio = as_finite_float32(
+        indexed_observations["log_length_ratio"],
+        "Gene length offsets",
+    )
+
+    log_size_factor = as_finite_float32(
+        indexed_observations["log_size_factor"],
+        "Sequencing depth offsets",
+    )
+
+    representation_lookup = (
+        build_gene_representation_lookup(
+            gene_mapping
+        )
+    )
+
+    if gene_indices.max() >= len(
+        representation_lookup
+    ):
+        raise ValueError(
+            "Some observation genes have no "
+            "genomic representation."
+        )
+
+    representation_indices = (
+        representation_lookup[gene_indices]
+    )
+
+    if (representation_indices < 0).any():
+        raise ValueError(
+            "Some observation genes have no "
+            "genomic representation."
+        )
+
+    # Sort once rather than grouping DataFrames every epoch.
+    order = np.lexsort(
+        (gene_indices, run_indices)
+    )
+
+    sorted_genes = gene_indices[order]
+
+    sorted_runs = run_indices[order]
+
+    duplicate_pairs = (
+        (sorted_runs[1:] == sorted_runs[:-1])
+        & (sorted_genes[1:] == sorted_genes[:-1])
+    )
+
+    if duplicate_pairs.any():
+        raise ValueError(
+            "Training observations contain duplicate "
+            "gene-run pairs."
+        )
+
+    run_starts = np.flatnonzero(
+        sorted_runs[1:] != sorted_runs[:-1]
+    ) + 1
+
+    run_offsets = np.concatenate((
+        np.array([0], dtype=np.int64),
+        run_starts.astype(
+            np.int64,
+            copy=False,
+        ),
+        np.array(
+            [len(sorted_runs)],
+            dtype=np.int64,
+        ),
+    ))
+
+    run_ids = sorted_runs[
+        run_offsets[:-1]
+    ]
+
+    return ObservationTable(
+        gene_indices=sorted_genes,
+        run_indices=sorted_runs,
+        representation_indices=(
+            representation_indices[order]
+        ),
+        readcounts=readcounts[order],
+        log_length_ratio=log_length_ratio[order],
+        log_size_factor=log_size_factor[order],
+        run_ids=run_ids,
+        run_offsets=run_offsets,
+    )
