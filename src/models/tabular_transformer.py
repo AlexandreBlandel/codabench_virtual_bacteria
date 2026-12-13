@@ -423,3 +423,87 @@ class TabularTransformerEncoder(nn.Module):
 
         return hidden[:, 0, :]
 
+
+class TabularTransformer(nn.Module):
+    """Fuse genomic, transcriptomic and experimental information.
+
+    The model tokenizes each information source, contextualizes
+    the resulting feature tokens and returns one representation
+    per target gene-experiment pair.
+    """
+
+    def __init__(
+        self,
+        genomic_dim=DEFAULT_GENOMIC_DIM,
+        fingerprint_dim=DEFAULT_FINGERPRINT_DIM,
+        d_model=DEFAULT_D_MODEL,
+        n_heads=DEFAULT_N_HEADS,
+        n_layers=DEFAULT_N_LAYERS,
+        feedforward_dim=DEFAULT_FEEDFORWARD_DIM,
+        dropout=DEFAULT_TRANSFORMER_DROPOUT,
+    ):
+        """Initialize the complete tabular fusion module.
+
+        Args:
+            genomic_dim (int): Genomic embedding dimension.
+            fingerprint_dim (int): Fingerprint dimension.
+            d_model (int): Transformer token and output dimension.
+            n_heads (int): Number of attention heads.
+            n_layers (int): Number of transformer layers.
+            feedforward_dim (int): Hidden feed-forward dimension.
+            dropout (float): Transformer dropout probability.
+        """
+        super().__init__()
+
+        self.tokenizer = FusionTokenizer(
+            genomic_dim=genomic_dim,
+            fingerprint_dim=fingerprint_dim,
+            d_model=d_model,
+        )
+
+        self.encoder = TabularTransformerEncoder(
+            d_model=d_model,
+            n_heads=n_heads,
+            n_layers=n_layers,
+            feedforward_dim=feedforward_dim,
+            dropout=dropout,
+        )
+
+        self.output_dim = int(d_model)
+
+        self.n_tokens = N_FUSION_TOKENS
+
+    def forward(
+        self,
+        genomic_embeddings,
+        fingerprints,
+        fingerprint_available,
+        metadata_tokens,
+    ):
+        """Compute fused gene-experiment representations.
+
+        All inputs must be aligned with the same target observations.
+
+        Args:
+            genomic_embeddings (torch.Tensor): Target genomic
+                embeddings of shape (batch_size, genomic_dim).
+            fingerprints (torch.Tensor): Transcriptomic fingerprints
+                of shape (batch_size, fingerprint_dim).
+            fingerprint_available (torch.Tensor): Boolean fingerprint
+                availability indicators of shape (batch_size,).
+            metadata_tokens (torch.Tensor): Experimental metadata
+                tokens of shape
+                (batch_size, n_metadata_tokens, d_model).
+
+        Returns:
+            torch.Tensor: Fused representations of shape
+                (batch_size, d_model).
+        """
+        tokens = self.tokenizer(
+            genomic_embeddings,
+            fingerprints,
+            fingerprint_available,
+            metadata_tokens,
+        )
+
+        return self.encoder(tokens)
