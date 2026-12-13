@@ -234,3 +234,191 @@ class GeneExpressionModel(nn.Module):
             metadata_tokens,
             fingerprint_available,
         )
+
+    def predict_targets(
+        self,
+        genomic_tokens,
+        fingerprint_tokens,
+        metadata_tokens,
+        target_gene_indices,
+        target_run_indices,
+        log_length_ratio,
+        log_size_factor,
+    ):
+        """Predict negative binomial parameters for target pairs.
+
+        Shared genomic and experiment tokens are gathered in
+        target observation order before transformer fusion.
+
+        Args:
+            genomic_tokens (torch.Tensor): Shared genomic tokens
+                of shape (n_genomic, d_model).
+            fingerprint_tokens (torch.Tensor): Shared fingerprint
+                tokens of shape (n_runs, d_model).
+            metadata_tokens (torch.Tensor): Shared metadata tokens
+                of shape (n_runs, 15, d_model).
+            target_gene_indices (torch.Tensor): Local genomic
+                indices of shape (batch_size,).
+            target_run_indices (torch.Tensor): Local context
+                indices of shape (batch_size,).
+            log_length_ratio (torch.Tensor): Target gene length
+                offsets of shape (batch_size,).
+            log_size_factor (torch.Tensor): Target sequencing
+                depth offsets of shape (batch_size,).
+
+        Returns:
+            tuple[torch.Tensor, torch.Tensor]:
+                Predicted FP32 log means and concentration
+                parameters, both of shape (batch_size,).
+
+        Raises:
+            ValueError: If target indices have invalid shapes
+                or dtypes, or if context table sizes differ.
+        """
+        if (
+            target_gene_indices.ndim != 1
+            or target_run_indices.shape
+            != target_gene_indices.shape
+        ):
+            raise ValueError(
+                "Target gene and run indices must be "
+                "one-dimensional and have identical shapes."
+            )
+
+        if (
+            target_gene_indices.dtype != torch.long
+            or target_run_indices.dtype != torch.long
+        ):
+            raise ValueError(
+                "Target indices must use torch.long."
+            )
+
+        if target_gene_indices.numel() == 0:
+            raise ValueError(
+                "Cannot predict an empty target batch."
+            )
+
+        if (
+            fingerprint_tokens.shape[0]
+            != metadata_tokens.shape[0]
+        ):
+            raise ValueError(
+                "Fingerprint and metadata context tables "
+                "must have identical lengths."
+            )
+
+        target_genomic_tokens = genomic_tokens.index_select(
+            0,
+            target_gene_indices,
+        )
+
+        target_fingerprint_tokens = (
+            fingerprint_tokens.index_select(
+                0,
+                target_run_indices,
+            )
+        )
+
+        target_metadata_tokens = metadata_tokens.index_select(
+            0,
+            target_run_indices,
+        )
+
+        fusion_tokens = (
+            self.transformer.tokenizer.assemble_tokens(
+                target_genomic_tokens,
+                target_fingerprint_tokens,
+                target_metadata_tokens,
+            )
+        )
+
+        fused_representations = self.transformer.encoder(
+            fusion_tokens
+        )
+
+        return self.probabilistic_head(
+            fused_representations,
+            log_length_ratio,
+            log_size_factor,
+        )
+
+    def forward(
+        self,
+        genomic_blocks,
+        genomic_block_masks,
+        numeric,
+        numeric_mask,
+        categorical,
+        fingerprint_gene_indices,
+        fingerprint_run_indices,
+        fingerprint_expression,
+        target_gene_indices,
+        target_run_indices,
+        log_length_ratio,
+        log_size_factor,
+    ):
+        """Run the complete trainable gene expression model.
+
+        Genomic embeddings, fingerprint tokens and metadata
+        tokens are computed once for their respective unique
+        input rows and reused across target observations.
+
+        Args:
+            genomic_blocks (torch.Tensor): Cached genomic blocks
+                of shape (n_genomic, 16, 1024).
+            genomic_block_masks (torch.Tensor): Boolean genomic
+                block masks of shape (n_genomic, 16).
+            numeric (torch.Tensor): Numerical metadata of shape
+                (n_runs, 4).
+            numeric_mask (torch.Tensor): Boolean numerical
+                metadata masks of shape (n_runs, 4).
+            categorical (torch.Tensor): Categorical metadata
+                indices of shape (n_runs, 11).
+            fingerprint_gene_indices (torch.Tensor): Local genomic
+                indices of authorized fingerprint observations.
+            fingerprint_run_indices (torch.Tensor): Local context
+                indices of authorized fingerprint observations.
+            fingerprint_expression (torch.Tensor): Normalized
+                expression values of fingerprint observations.
+            target_gene_indices (torch.Tensor): Local genomic
+                indices of target observations.
+            target_run_indices (torch.Tensor): Local context
+                indices of target observations.
+            log_length_ratio (torch.Tensor): Target gene length
+                offsets.
+            log_size_factor (torch.Tensor): Target sequencing
+                depth offsets.
+
+        Returns:
+            tuple[torch.Tensor, torch.Tensor]:
+                Predicted FP32 log means and concentration
+                parameters of shape (batch_size,).
+        """
+        genomic_embeddings, genomic_tokens = (
+            self.encode_genomic(
+                genomic_blocks,
+                genomic_block_masks,
+            )
+        )
+
+        fingerprint_tokens, metadata_tokens, _ = (
+            self.encode_runs(
+                genomic_embeddings,
+                numeric,
+                numeric_mask,
+                categorical,
+                fingerprint_gene_indices,
+                fingerprint_run_indices,
+                fingerprint_expression,
+            )
+        )
+
+        return self.predict_targets(
+            genomic_tokens,
+            fingerprint_tokens,
+            metadata_tokens,
+            target_gene_indices,
+            target_run_indices,
+            log_length_ratio,
+            log_size_factor,
+        )
