@@ -148,3 +148,151 @@ def negative_binomial_nll(
         )
 
     return nll
+
+
+def reduce_nll(
+    nll,
+    reduction="mean",
+    cap=None,
+):
+    """Optionally cap and reduce individual likelihood losses.
+
+    Capping is applied independently to each observation before
+    any reduction.
+
+    Args:
+        nll (torch.Tensor): Individual negative log-likelihoods.
+        reduction (str): One of "none", "mean" or "sum".
+        cap (float or None): Optional positive per-observation cap.
+
+    Returns:
+        torch.Tensor: Individual or reduced likelihood losses.
+
+    Raises:
+        ValueError: If the reduction, cap or input shape is invalid.
+    """
+    if nll.ndim != 1:
+        raise ValueError(
+            "Individual likelihood losses must be one-dimensional."
+        )
+
+    if not nll.is_floating_point():
+        raise ValueError(
+            "Likelihood losses must be floating-point."
+        )
+
+    if reduction not in VALID_REDUCTIONS:
+        raise ValueError(
+            f"Unsupported reduction: {reduction}."
+        )
+
+    if reduction == "mean" and nll.numel() == 0:
+        raise ValueError(
+            "Cannot average an empty observation batch."
+        )
+
+    if cap is not None:
+        cap = float(cap)
+
+        if (
+            not math.isfinite(cap)
+            or cap <= 0.0
+        ):
+            raise ValueError(
+                "The NLL cap must be finite and positive."
+            )
+
+        nll = nll.clamp_max(cap)
+
+    if reduction == "none":
+        return nll
+
+    if reduction == "sum":
+        return nll.sum()
+
+    return nll.mean()
+
+
+def negative_binomial_loss(
+    log_mu,
+    sigma,
+    readcounts,
+    reduction="mean",
+    cap=None,
+    gamma_dtype=torch.float64,
+):
+    """Compute the differentiable training objective.
+
+    The default objective is the mean uncapped negative binomial
+    negative log-likelihood. An optional cap can be enabled for
+    controlled training experiments.
+
+    Args:
+        log_mu (torch.Tensor): Predicted log means.
+        sigma (torch.Tensor): Positive concentration parameters.
+        readcounts (torch.Tensor): Observed raw read counts.
+        reduction (str): Reduction applied to individual losses.
+        cap (float or None): Optional per-observation NLL cap.
+        gamma_dtype (torch.dtype): Precision of log-gamma terms.
+
+    Returns:
+        torch.Tensor: Individual or reduced training losses.
+    """
+    nll = negative_binomial_nll(
+        log_mu,
+        sigma,
+        readcounts,
+        gamma_dtype=gamma_dtype,
+    )
+
+    return reduce_nll(
+        nll,
+        reduction=reduction,
+        cap=cap,
+    )
+
+
+@torch.no_grad()
+def capped_negative_binomial_nll(
+    log_mu,
+    sigma,
+    readcounts,
+    reduction="mean",
+    cap=DEFAULT_NLL_CAP,
+    gamma_dtype=torch.float64,
+):
+    """Compute the capped likelihood metric for evaluation.
+
+    Individual negative log-likelihoods are capped before reduction.
+    This function is intended for evaluation, not optimization.
+
+    Args:
+        log_mu (torch.Tensor): Predicted log means.
+        sigma (torch.Tensor): Positive concentration parameters.
+        readcounts (torch.Tensor): Observed raw read counts.
+        reduction (str): Reduction applied to individual losses.
+        cap (float): Per-observation NLL cap.
+        gamma_dtype (torch.dtype): Precision of log-gamma terms.
+
+    Returns:
+        torch.Tensor: Individual or reduced capped losses.
+    """
+    # Match the numerical parameter floors used by the
+    # official competition scorer without exponentiating log_mu.
+    log_mu = log_mu.clamp_min(
+        math.log(SCORING_EPS)
+    )
+
+    sigma = sigma.clamp_min(
+        SCORING_EPS
+    )
+
+    return negative_binomial_loss(
+        log_mu,
+        sigma,
+        readcounts,
+        reduction=reduction,
+        cap=cap,
+        gamma_dtype=gamma_dtype,
+    )
+
