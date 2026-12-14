@@ -694,3 +694,128 @@ def iter_run_contexts(
         )
 
         cursor = target_stop
+
+
+def iter_epoch_plans(
+    observations,
+    config,
+    epoch=0,
+):
+    """Generate reproducible context-aware batch plans.
+
+    Experiments and target partitions are shuffled each epoch.
+
+    A bounded group of experiments is processed in rounds, with
+    at most one context per experiment in each batch. This prevents
+    target observations from entering another context of the same
+    experiment within the same optimizer step.
+
+    Args:
+        observations (ObservationTable): Authorized observations.
+        config (BatchConfig): Batch construction configuration.
+        epoch (int): Non-negative epoch index.
+
+    Yields:
+        BatchPlan: Planned target and fingerprint rows.
+    """
+    if (
+        isinstance(epoch, bool)
+        or not isinstance(epoch, Integral)
+        or epoch < 0
+    ):
+        raise ValueError(
+            "Epoch index must be a "
+            "non-negative integer."
+        )
+
+    rng = np.random.default_rng(
+        np.random.SeedSequence([
+            int(config.seed),
+            int(epoch),
+        ])
+    )
+
+    run_order = rng.permutation(
+        observations.n_runs
+    )
+
+    group_size = (
+        config.max_contexts_per_batch
+    )
+
+    # Keep only a bounded number of experiment permutations
+    # active instead of materializing a complete epoch.
+    for group_start in range(
+        0,
+        len(run_order),
+        group_size,
+    ):
+        group_positions = run_order[
+            group_start:
+            group_start + group_size
+        ]
+
+        active_iterators = [
+            iter_run_contexts(
+                observations,
+                int(run_position),
+                config,
+                rng,
+            )
+            for run_position in group_positions
+        ]
+
+        while active_iterators:
+            next_iterators = []
+
+            pending_contexts = []
+            pending_targets = 0
+
+            for context_iterator in active_iterators:
+                try:
+                    context = next(
+                        context_iterator
+                    )
+                except StopIteration:
+                    continue
+
+                next_iterators.append(
+                    context_iterator
+                )
+
+                n_targets = len(
+                    context.target_rows
+                )
+
+                # Flush before exceeding either batch limit.
+                if pending_contexts and (
+                    pending_targets + n_targets
+                    > config.batch_size
+                    or len(pending_contexts)
+                    >= config.max_contexts_per_batch
+                ):
+                    yield BatchPlan(
+                        contexts=tuple(
+                            pending_contexts
+                        )
+                    )
+
+                    pending_contexts = []
+                    pending_targets = 0
+
+                pending_contexts.append(
+                    context
+                )
+
+                pending_targets += n_targets
+
+            # End the round before another context from an
+            # already processed experiment can be included.
+            if pending_contexts:
+                yield BatchPlan(
+                    contexts=tuple(
+                        pending_contexts
+                    )
+                )
+
+            active_iterators = next_iterators
