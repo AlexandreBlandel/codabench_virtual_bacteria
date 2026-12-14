@@ -434,3 +434,117 @@ def build_observation_table(
         run_ids=run_ids,
         run_offsets=run_offsets,
     )
+
+
+@dataclass(frozen=True)
+class ContextPlan:
+    """One experiment context with disjoint targets and fingerprint."""
+
+    run_idx: int
+    mode: str
+
+    target_rows: np.ndarray
+    fingerprint_rows: np.ndarray
+
+
+@dataclass(frozen=True)
+class BatchPlan:
+    """Collection of experiment contexts for one optimizer step."""
+
+    contexts: tuple
+
+    @property
+    def n_targets(self):
+        return sum(
+            len(context.target_rows)
+            for context in self.contexts
+        )
+
+    @property
+    def n_fingerprint_observations(self):
+        return sum(
+            len(context.fingerprint_rows)
+            for context in self.contexts
+        )
+
+
+def sample_context_rows(
+    shuffled_rows,
+    target_start,
+    target_stop,
+    max_observations,
+    rng,
+):
+    """Sample fingerprint rows outside a contiguous target interval.
+
+    Sampling is uniform and without replacement. Complement indices
+    are mapped directly to the original shuffled row array, avoiding
+    explicit construction of the full candidate complement.
+
+    Args:
+        shuffled_rows (np.ndarray): Permuted rows of one experiment.
+        target_start (int): Inclusive target interval start.
+        target_stop (int): Exclusive target interval end.
+        max_observations (int): Maximum fingerprint size.
+        rng (np.random.Generator): Random number generator.
+
+    Returns:
+        np.ndarray: Selected fingerprint rows.
+    """
+    if shuffled_rows.ndim != 1:
+        raise ValueError(
+            "Shuffled rows must be one-dimensional."
+        )
+
+    if not (
+        0 <= target_start
+        < target_stop
+        <= len(shuffled_rows)
+    ):
+        raise ValueError(
+            "Invalid target interval."
+        )
+
+    if max_observations < 0:
+        raise ValueError(
+            "Fingerprint size cannot be negative."
+        )
+
+    n_targets = (
+        target_stop - target_start
+    )
+
+    n_available = (
+        len(shuffled_rows) - n_targets
+    )
+
+    sample_size = min(
+        n_available,
+        max_observations,
+    )
+
+    if sample_size == 0:
+        return np.empty(
+            0,
+            dtype=np.int64,
+        )
+
+    if sample_size == n_available:
+        positions = np.arange(
+            n_available,
+            dtype=np.int64,
+        )
+    else:
+        positions = rng.choice(
+            n_available,
+            size=sample_size,
+            replace=False,
+        )
+
+    # Skip the entire target interval when mapping sampled
+    # complement positions back to experiment rows.
+    positions += (
+        positions >= target_start
+    ) * n_targets
+
+    return shuffled_rows[positions]
