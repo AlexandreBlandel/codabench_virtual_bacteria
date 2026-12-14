@@ -548,3 +548,149 @@ def sample_context_rows(
     ) * n_targets
 
     return shuffled_rows[positions]
+
+
+def iter_run_contexts(
+    observations,
+    run_position,
+    config,
+    rng,
+):
+    """Partition an experiment into disjoint target contexts.
+
+    An optional small target group approximates a near-complete
+    transcriptomic context. Remaining observations are partitioned
+    into partial or missing-context target groups.
+
+    Every experiment observation is emitted exactly once as a
+    target. Fingerprints are sampled from non-target observations
+    belonging to the same experiment.
+
+    Yields:
+        ContextPlan: One target group and its authorized context.
+    """
+    run_start, run_stop = (
+        observations.rows_for_run(
+            run_position
+        )
+    )
+
+    run_idx = int(
+        observations.run_ids[run_position]
+    )
+
+    shuffled_rows = np.arange(
+        run_start,
+        run_stop,
+        dtype=np.int64,
+    )
+
+    rng.shuffle(shuffled_rows)
+
+    n_observations = len(
+        shuffled_rows
+    )
+
+    cursor = 0
+
+    # Optionally create one small masked target group to
+    # approximate a nearly complete transcriptomic context.
+    if (
+        n_observations > 1
+        and rng.random()
+        < config.near_complete_probability
+    ):
+        n_near_complete_targets = min(
+            n_observations - 1,
+            config.max_targets_per_context,
+            max(
+                1,
+                math.ceil(
+                    config.near_complete_target_fraction
+                    * n_observations
+                ),
+            ),
+        )
+
+        fingerprint_rows = sample_context_rows(
+            shuffled_rows,
+            0,
+            n_near_complete_targets,
+            config.max_fingerprint_observations,
+            rng,
+        )
+
+        yield ContextPlan(
+            run_idx=run_idx,
+            mode="near_complete",
+            target_rows=(
+                shuffled_rows[
+                    :n_near_complete_targets
+                ]
+            ),
+            fingerprint_rows=fingerprint_rows,
+        )
+
+        cursor = n_near_complete_targets
+
+    # Limit regular target groups so that approximately
+    # the configured observed fraction can remain available.
+    partial_pool_size = math.floor(
+        config.partial_observed_fraction
+        * n_observations
+    )
+
+    regular_target_size = min(
+        config.max_targets_per_context,
+        max(
+            1,
+            n_observations - partial_pool_size,
+        ),
+    )
+
+    while cursor < n_observations:
+        target_stop = min(
+            cursor + regular_target_size,
+            n_observations,
+        )
+
+        target_rows = shuffled_rows[
+            cursor:target_stop
+        ]
+
+        if (
+            rng.random()
+            < config.missing_probability
+        ):
+            fingerprint_rows = np.empty(
+                0,
+                dtype=np.int64,
+            )
+        else:
+            fingerprint_rows = (
+                sample_context_rows(
+                    shuffled_rows,
+                    cursor,
+                    target_stop,
+                    min(
+                        partial_pool_size,
+                        config.max_fingerprint_observations,
+                    ),
+                    rng,
+                )
+            )
+
+        mode = (
+            "partial"
+            if len(fingerprint_rows) > 0
+            else "missing"
+        )
+
+        yield ContextPlan(
+            run_idx=run_idx,
+            mode=mode,
+            target_rows=target_rows,
+            fingerprint_rows=fingerprint_rows,
+        )
+
+        cursor = target_stop
