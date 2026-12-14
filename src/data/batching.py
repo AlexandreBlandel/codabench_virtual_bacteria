@@ -1241,3 +1241,70 @@ def build_batch_tensors(
         target_readcounts,
         unique_representations,
     )
+
+
+@dataclass(frozen=True)
+class TrainingBatch:
+    """Materialized model inputs and supervised training targets.
+
+    Batch planning information and global representation IDs remain
+    on the CPU for diagnostics and reproducibility.
+    """
+
+    model_inputs: dict
+    readcounts: torch.Tensor
+
+    representation_indices: np.ndarray
+
+    plan: BatchPlan
+
+    @property
+    def n_targets(self):
+        return self.readcounts.numel()
+
+    @property
+    def n_genomic(self):
+        return len(
+            self.representation_indices
+        )
+
+    @property
+    def n_contexts(self):
+        return len(
+            self.plan.contexts
+        )
+
+    @property
+    def n_fingerprint_observations(self):
+        return (
+            self.plan.n_fingerprint_observations
+        )
+
+    def to(
+        self,
+        device,
+        non_blocking=False,
+    ):
+        """Return a batch with model tensors moved to a device.
+
+        Planning information is retained on the CPU.
+        """
+        return TrainingBatch(
+            model_inputs={
+                name: tensor.to(
+                    device=device,
+                    non_blocking=non_blocking,
+                )
+                for name, tensor in (
+                    self.model_inputs.items()
+                )
+            },
+            readcounts=self.readcounts.to(
+                device=device,
+                non_blocking=non_blocking,
+            ),
+            representation_indices=(
+                self.representation_indices
+            ),
+            plan=self.plan,
+        )
