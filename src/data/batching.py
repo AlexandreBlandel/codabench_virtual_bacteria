@@ -957,3 +957,287 @@ def validate_batch_plan(
         run_ids.add(
             context.run_idx
         )
+
+
+def build_metadata_lookup(
+    metadata,
+    observations,
+):
+    """Map global experiment identifiers to metadata array rows."""
+    metadata_run_indices = (
+        as_nonnegative_int32(
+            metadata.run_indices,
+            "Metadata run indices",
+        )
+    )
+
+    n_runs = len(
+        metadata_run_indices
+    )
+
+    if (
+        metadata.numeric.shape != (n_runs, 4)
+        or metadata.numeric_mask.shape != (n_runs, 4)
+        or metadata.categorical.shape != (n_runs, 11)
+    ):
+        raise ValueError(
+            "Invalid experimental metadata shapes."
+        )
+
+    lookup = {
+        int(run_idx): position
+        for position, run_idx in enumerate(
+            metadata_run_indices
+        )
+    }
+
+    if len(lookup) != n_runs:
+        raise ValueError(
+            "Metadata contains duplicate "
+            "experiment identifiers."
+        )
+
+    missing_runs = [
+        int(run_idx)
+        for run_idx in observations.run_ids
+        if int(run_idx) not in lookup
+    ]
+
+    if missing_runs:
+        raise ValueError(
+            "Some training experiments have "
+            "no metadata rows."
+        )
+
+    return lookup
+
+
+def build_batch_tensors(
+    plan,
+    observations,
+    metadata,
+    metadata_lookup,
+    cache,
+    config,
+):
+    """Materialize a batch plan as CPU model inputs and targets.
+
+    Genomic representations required by both target observations
+    and transcriptomic fingerprints are deduplicated before the
+    biological cache is accessed.
+
+    Args:
+        plan (BatchPlan): Target and fingerprint observation rows.
+        observations (ObservationTable): Authorized observations.
+        metadata (MetadataArrays): Preprocessed experimental data.
+        metadata_lookup (dict): Global run to metadata row mapping.
+        cache (BiologicalCache): Cached genomic representations.
+        config (BatchConfig): Batch construction configuration.
+
+    Returns:
+        tuple[dict, torch.Tensor, np.ndarray]:
+            CPU model inputs, int64 target read counts, and the
+            global genomic representation identifiers corresponding
+            to the local genomic input table.
+    """
+    validate_batch_plan(
+        plan,
+        observations,
+        config,
+    )
+
+    contexts = plan.contexts
+
+    target_rows = np.concatenate([
+        context.target_rows
+        for context in contexts
+    ])
+
+    fingerprint_rows = np.concatenate([
+        context.fingerprint_rows
+        for context in contexts
+    ])
+
+    # Context indices are local to the metadata and
+    # fingerprint tables of the current batch.
+    local_run_indices = np.arange(
+        len(contexts),
+        dtype=np.int64,
+    )
+
+    target_run_indices = np.repeat(
+        local_run_indices,
+        [
+            len(context.target_rows)
+            for context in contexts
+        ],
+    )
+
+    fingerprint_run_indices = np.repeat(
+        local_run_indices,
+        [
+            len(context.fingerprint_rows)
+            for context in contexts
+        ],
+    )
+
+    target_representations = (
+        observations.representation_indices[
+            target_rows
+        ]
+    )
+
+    fingerprint_representations = (
+        observations.representation_indices[
+            fingerprint_rows
+        ]
+    )
+
+    all_representations = np.concatenate((
+        target_representations,
+        fingerprint_representations,
+    ))
+
+    # One cache lookup per unique representation, including
+    # representations shared by both branches of the model.
+    (
+        unique_representations,
+        inverse_indices,
+    ) = np.unique(
+        all_representations,
+        return_inverse=True,
+    )
+
+    n_targets = len(
+        target_rows
+    )
+
+    target_gene_indices = (
+        inverse_indices[:n_targets]
+        .astype(
+            np.int64,
+            copy=False,
+        )
+    )
+
+    fingerprint_gene_indices = (
+        inverse_indices[n_targets:]
+        .astype(
+            np.int64,
+            copy=False,
+        )
+    )
+
+    genomic_blocks, genomic_block_masks = (
+        cache.read(
+            unique_representations
+        )
+    )
+
+    metadata_positions = np.array([
+        metadata_lookup[
+            context.run_idx
+        ]
+        for context in contexts
+    ], dtype=np.int64)
+
+    fingerprint_readcounts = (
+        torch.from_numpy(
+            observations.readcounts[
+                fingerprint_rows
+            ].astype(np.float32)
+        )
+    )
+
+    fingerprint_length_offsets = (
+        torch.from_numpy(
+            observations.log_length_ratio[
+                fingerprint_rows
+            ]
+        )
+    )
+
+    fingerprint_size_offsets = (
+        torch.from_numpy(
+            observations.log_size_factor[
+                fingerprint_rows
+            ]
+        )
+    )
+
+    # Reuse the normalization validated in the Deep Sets
+    # module. Only authorized fingerprint counts are used.
+    fingerprint_expression = normalize_readcounts(
+        fingerprint_readcounts,
+        fingerprint_length_offsets,
+        fingerprint_size_offsets,
+    )
+
+    model_inputs = {
+        "genomic_blocks": genomic_blocks,
+        "genomic_block_masks": genomic_block_masks,
+
+        "numeric": torch.from_numpy(
+            metadata.numeric[
+                metadata_positions
+            ]
+        ),
+
+        "numeric_mask": torch.from_numpy(
+            metadata.numeric_mask[
+                metadata_positions
+            ]
+        ),
+
+        "categorical": torch.from_numpy(
+            metadata.categorical[
+                metadata_positions
+            ]
+        ),
+
+        "fingerprint_gene_indices": torch.from_numpy(
+            fingerprint_gene_indices
+        ),
+
+        "fingerprint_run_indices": torch.from_numpy(
+            fingerprint_run_indices
+        ),
+
+        "fingerprint_expression": (
+            fingerprint_expression
+        ),
+
+        "target_gene_indices": torch.from_numpy(
+            target_gene_indices
+        ),
+
+        "target_run_indices": torch.from_numpy(
+            target_run_indices
+        ),
+
+        "log_length_ratio": torch.from_numpy(
+            observations.log_length_ratio[
+                target_rows
+            ]
+        ),
+
+        "log_size_factor": torch.from_numpy(
+            observations.log_size_factor[
+                target_rows
+            ]
+        ),
+    }
+
+    # Keep target counts exact for the FP64 gamma terms
+    # of the negative binomial training objective.
+    target_readcounts = torch.from_numpy(
+        observations.readcounts[
+            target_rows
+        ].astype(np.int64)
+    )
+
+    return (
+        model_inputs,
+        target_readcounts,
+        unique_representations,
+    )
