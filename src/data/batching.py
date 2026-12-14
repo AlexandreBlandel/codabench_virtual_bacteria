@@ -819,3 +819,141 @@ def iter_epoch_plans(
                 )
 
             active_iterators = next_iterators
+
+
+def validate_context_plan(
+    context,
+    observations,
+    config,
+):
+    """Validate context membership and target exclusion.
+
+    Validation operates on observation row identities rather than
+    genomic representation identities. Distinct genes may share
+    a compressed genomic representation.
+    """
+    if context.mode not in (
+        "partial",
+        "near_complete",
+        "missing",
+    ):
+        raise ValueError(
+            "Unsupported transcriptomic context mode."
+        )
+
+    for name, rows in (
+        ("target", context.target_rows),
+        ("fingerprint", context.fingerprint_rows),
+    ):
+        rows = np.asarray(rows)
+
+        if (
+            rows.ndim != 1
+            or rows.dtype.kind not in "iu"
+        ):
+            raise ValueError(
+                f"{name} rows must be a "
+                "one-dimensional integer array."
+            )
+
+        if (
+            (rows < 0).any()
+            or (rows >= len(observations)).any()
+        ):
+            raise ValueError(
+                f"{name} rows are out of bounds."
+            )
+
+        if len(np.unique(rows)) != len(rows):
+            raise ValueError(
+                f"{name} rows contain duplicates."
+            )
+
+        if not np.all(
+            observations.run_indices[rows]
+            == context.run_idx
+        ):
+            raise ValueError(
+                f"{name} rows do not belong "
+                "to the context experiment."
+            )
+
+    if not (
+        1 <= len(context.target_rows)
+        <= config.max_targets_per_context
+    ):
+        raise ValueError(
+            "Invalid number of context targets."
+        )
+
+    if (
+        len(context.fingerprint_rows)
+        > config.max_fingerprint_observations
+    ):
+        raise ValueError(
+            "Fingerprint observation limit exceeded."
+        )
+
+    if (
+        context.mode == "missing"
+    ) != (
+        len(context.fingerprint_rows) == 0
+    ):
+        raise ValueError(
+            "Context mode and fingerprint "
+            "availability are inconsistent."
+        )
+
+    overlap = np.intersect1d(
+        context.target_rows,
+        context.fingerprint_rows,
+        assume_unique=True,
+    )
+
+    if len(overlap) > 0:
+        raise ValueError(
+            "Target leakage detected in the "
+            "transcriptomic fingerprint."
+        )
+
+
+def validate_batch_plan(
+    plan,
+    observations,
+    config,
+):
+    """Validate batch limits and experiment independence."""
+    if not (
+        1 <= len(plan.contexts)
+        <= config.max_contexts_per_batch
+    ):
+        raise ValueError(
+            "Invalid number of batch contexts."
+        )
+
+    if not (
+        1 <= plan.n_targets
+        <= config.batch_size
+    ):
+        raise ValueError(
+            "Invalid number of batch targets."
+        )
+
+    run_ids = set()
+
+    for context in plan.contexts:
+        validate_context_plan(
+            context,
+            observations,
+            config,
+        )
+
+        if context.run_idx in run_ids:
+            raise ValueError(
+                "A batch cannot contain multiple contexts "
+                "from the same experiment."
+            )
+
+        run_ids.add(
+            context.run_idx
+        )
