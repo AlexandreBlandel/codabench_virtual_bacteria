@@ -1308,3 +1308,114 @@ class TrainingBatch:
             ),
             plan=self.plan,
         )
+
+
+class TrainingBatchBuilder:
+    """Construct reproducible training batches from cached genomics.
+
+    The observation table must contain only authorized training
+    observations whose genomic representations are already cached.
+
+    Batch construction remains on the CPU until an explicit
+    device transfer is requested.
+
+    Args:
+        observations (ObservationTable): Authorized observations.
+        metadata (MetadataArrays): Preprocessed metadata.
+        cache (BiologicalCache): Biological representation cache.
+        config (BatchConfig): Batch construction configuration.
+    """
+
+    def __init__(
+        self,
+        observations,
+        metadata,
+        cache,
+        config=None,
+    ):
+        if config is None:
+            config = BatchConfig()
+
+        if not isinstance(
+            config,
+            BatchConfig,
+        ):
+            raise TypeError(
+                "config must be a BatchConfig instance."
+            )
+
+        self.observations = observations
+        self.metadata = metadata
+        self.cache = cache
+        self.config = config
+
+        self.metadata_lookup = (
+            build_metadata_lookup(
+                metadata,
+                observations,
+            )
+        )
+
+        required_representations = np.unique(
+            observations.representation_indices
+        )
+
+        missing_representations = (
+            cache.missing(
+                required_representations
+            )
+        )
+
+        if len(missing_representations) > 0:
+            raise ValueError(
+                "Training observations require "
+                f"{len(missing_representations)} "
+                "uncached genomic representations."
+            )
+
+    def __len__(self):
+        """Return the number of targets in a complete epoch."""
+        return len(
+            self.observations
+        )
+
+    def iter_plans(self, epoch=0):
+        """Iterate over lightweight batch plans."""
+        yield from iter_epoch_plans(
+            self.observations,
+            self.config,
+            epoch=epoch,
+        )
+
+    def build_batch(self, plan):
+        """Materialize one validated batch plan."""
+        (
+            model_inputs,
+            readcounts,
+            representation_indices,
+        ) = build_batch_tensors(
+            plan,
+            self.observations,
+            self.metadata,
+            self.metadata_lookup,
+            self.cache,
+            self.config,
+        )
+
+        return TrainingBatch(
+            model_inputs=model_inputs,
+            readcounts=readcounts,
+            representation_indices=(
+                representation_indices
+            ),
+            plan=plan,
+        )
+
+    def iter_epoch(self, epoch=0):
+        """Materialize training batches lazily for one epoch."""
+        for plan in self.iter_plans(
+            epoch=epoch
+        ):
+            yield self.build_batch(
+                plan
+            )
