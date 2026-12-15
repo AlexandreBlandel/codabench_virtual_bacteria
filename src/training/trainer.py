@@ -312,3 +312,79 @@ class Trainer:
             betas=(float(self.config.beta1), float(self.config.beta2)),
             eps=float(self.config.eps),
         )
+
+    def _step_context(self, batch):
+        """Describe the attempted update using one-based display numbers."""
+        history = self.history
+        return (
+            f"epoch={history.n_epochs + 1}, batch={history.unrecorded_steps + 1}, "
+            f"step={history.total_steps + 1}, targets={batch.n_targets}, "
+            f"precision={self.config.precision}, device={self.device}"
+        )
+
+    def _train_step(self, batch):
+        """Perform one update and increment the global step on success.
+
+        Args:
+            batch (TrainingBatch): Nonempty batch transferred to the device.
+
+        Returns:
+            tuple[torch.Tensor, torch.Tensor]: Detached vector of mean loss,
+                capped loss and dispersion, and the pre-clipping gradient norm.
+
+        Raises:
+            ValueError: If the batch is empty.
+            FloatingPointError: For invalid predictions or loss statistics.
+            RuntimeError: If gradient computation or clipping fails.
+        """
+        if batch.n_targets == 0 or batch.n_genomic == 0:
+            raise ValueError(
+                f"Empty training batch ({self._step_context(batch)})."
+            )
+        batch = batch.to(self.device, non_blocking=True)
+        self.optimizer.zero_grad(set_to_none=True)
+        with torch.autocast(
+            device_type=self.device.type,
+            dtype=torch.bfloat16,
+            enabled=self.use_amp,
+        ):
+            log_mu, sigma = self.model(**batch.model_inputs)
+
+        loss = negative_binomial_loss(log_mu, sigma, batch.readcounts)
+        capped = capped_negative_binomial_nll(log_mu, sigma, batch.readcounts)
+        stats = torch.stack((loss.detach(), capped, sigma.detach().mean()))
+        # Use a single host decision for all forward checks. Transfer
+        # individual flags only on failure, never raw training observations.
+        checks = {
+            "non-finite log_mu": log_mu.detach().isfinite().all(),
+            "non-finite sigma": sigma.detach().isfinite().all(),
+            "non-positive sigma": ~(sigma.detach() <= 0).any(),
+            "non-finite training NLL": stats[0].isfinite(),
+            "non-finite capped NLL": stats[1].isfinite(),
+            "non-finite mean dispersion": stats[2].isfinite(),
+        }
+        flags = torch.stack(tuple(checks.values()))
+        if not flags.all():
+            failures = [
+                name
+                for name, valid in zip(checks, flags.tolist())
+                if not valid
+            ]
+            raise FloatingPointError(
+                f"{', '.join(failures)} ({self._step_context(batch)})."
+            )
+
+        try:
+            loss.backward()
+            norm = nn.utils.clip_grad_norm_(
+                self.model.parameters(),
+                self.config.max_grad_norm,
+                error_if_nonfinite=True,
+            )
+        except RuntimeError as error:
+            raise RuntimeError(
+                f"Gradient computation failed ({self._step_context(batch)}): {error}"
+            ) from error
+        self.optimizer.step()
+        self.history.total_steps += 1
+        return stats, norm.detach()
