@@ -104,3 +104,53 @@ class TrainingConfig:
             "bf16",
         ):
             raise ValueError("precision must be fp32 or bf16.")
+
+
+@dataclass(frozen=True)
+class EpochMetrics:
+    """Statistics from the updates completed during one epoch.
+
+    Attributes:
+        epoch (int): Zero-based index. Log messages use one-based indices.
+        complete (bool): Whether the expected target count was reached.
+        n_targets (int): Number of processed target observations.
+        n_batches (int): Number of optimizer updates.
+        n_contexts (int): Sum of batch context counts.
+        n_fingerprint_observations (int): Total context observations used.
+        mean_batch_size (float): Targets per update.
+        genomic_reuse_factor (float): Target and context accesses divided
+            by the sum of batch-local unique representation counts.
+        training_nll (float): Mean uncapped loss per target before updates.
+        capped_nll (float): Mean capped loss per target during training.
+        dispersion (float): Target-weighted mean concentration.
+        learning_rate (float): First optimizer group's rate at epoch end.
+        mean_gradient_norm (float): Mean pre-clipping norm per update.
+        max_gradient_norm (float): Largest pre-clipping norm.
+        clipped_fraction (float): Fraction of norms above the limit.
+        elapsed_seconds (float): Wall time including batch preparation.
+        targets_per_second (float): Processed targets per elapsed second.
+        steps_per_second (float): Optimizer updates per elapsed second.
+        peak_gpu_memory_bytes (int or None): Peak PyTorch allocation on
+            the device during this epoch, including existing allocations.
+            CPU runs report None.
+    """
+
+    epoch: int
+    complete: bool
+    n_targets: int
+    n_batches: int
+    n_contexts: int
+    n_fingerprint_observations: int
+    mean_batch_size: float
+    genomic_reuse_factor: float
+    training_nll: float
+    capped_nll: float
+    dispersion: float
+    learning_rate: float
+    mean_gradient_norm: float
+    max_gradient_norm: float
+    clipped_fraction: float
+    elapsed_seconds: float
+    targets_per_second: float
+    steps_per_second: float
+    peak_gpu_memory_bytes: int | None
