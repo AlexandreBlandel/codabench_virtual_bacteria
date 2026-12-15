@@ -154,3 +154,61 @@ class EpochMetrics:
     targets_per_second: float
     steps_per_second: float
     peak_gpu_memory_bytes: int | None
+
+
+@dataclass
+class TrainingHistory:
+    """Mutable record of one run, including any partial final epoch.
+
+    Attributes:
+        epochs (list[EpochMetrics]): Finalized records in execution order.
+        total_steps (int): Successful updates, including unrecorded ones.
+        elapsed_seconds (float): Cumulative time spent running epochs.
+        stop_reason (str or None): Active runs use None. Normal stops use
+            max_epochs, max_steps or max_seconds. Abnormal stops use
+            error or interrupted and prevent implicit continuation.
+        error_message (str or None): Exception type and message on failure.
+    """
+
+    epochs: list[EpochMetrics] = field(default_factory=list)
+    total_steps: int = 0
+    elapsed_seconds: float = 0.0
+    stop_reason: str | None = None
+    error_message: str | None = None
+
+    @property
+    def n_epochs(self):
+        """Return the number of recorded epochs, including partial ones."""
+        return len(self.epochs)
+
+    @property
+    def n_complete_epochs(self):
+        """Return the number of fully completed epochs."""
+        return sum(epoch.complete for epoch in self.epochs)
+
+    @property
+    def recorded_steps(self):
+        """Return the updates represented by finalized epoch metrics."""
+        return sum(epoch.n_batches for epoch in self.epochs)
+
+    @property
+    def unrecorded_steps(self):
+        """Return successful updates without finalized epoch metrics."""
+        return self.total_steps - self.recorded_steps
+
+    @property
+    def terminated_abnormally(self):
+        """Return whether an exception or manual interruption ended the run."""
+        return self.stop_reason in ("error", "interrupted")
+
+    @property
+    def finished(self):
+        """Return whether execution has terminated."""
+        return self.stop_reason is not None
+
+    def mark_failure(self, error):
+        """Record an abnormal termination without retaining its traceback."""
+        self.stop_reason = (
+            "interrupted" if isinstance(error, KeyboardInterrupt) else "error"
+        )
+        self.error_message = f"{type(error).__name__}: {error}"
