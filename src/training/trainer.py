@@ -212,3 +212,103 @@ class TrainingHistory:
             "interrupted" if isinstance(error, KeyboardInterrupt) else "error"
         )
         self.error_message = f"{type(error).__name__}: {error}"
+
+
+class Trainer:
+    """Run one optimization session on variable-size batches.
+
+    Args:
+        model (GeneExpressionModel): Moved in place to the selected device
+            with FP32 parameters. Use a copy to preserve a reference model.
+        batch_builder (TrainingBatchBuilder): Its length counts targets.
+            iter_epoch must yield each observation exactly once as a target.
+        config (TrainingConfig or None): Defaults to TrainingConfig().
+        device (str or torch.device): CPU or CUDA training device.
+
+    Raises:
+        TypeError: If config is not a TrainingConfig.
+        ValueError: For invalid inputs or conflicting optimizer policies.
+        RuntimeError: When the requested hardware support is unavailable.
+    """
+
+    def __init__(self, model, batch_builder, config=None, device="cpu"):
+        """Validate the device and initialize the optimizer and history."""
+        self.config = TrainingConfig() if config is None else config
+        if not isinstance(self.config, TrainingConfig):
+            raise TypeError("config must be a TrainingConfig.")
+        self.device = torch.device(device)
+        if self.device.type not in ("cpu", "cuda"):
+            raise ValueError("Expected a CPU or CUDA device.")
+        if self.device.type == "cuda" and not torch.cuda.is_available():
+            raise RuntimeError("CUDA is unavailable.")
+        self.use_amp = self.config.precision == "bf16"
+        if self.use_amp:
+            if self.device.type != "cuda":
+                raise ValueError("BF16 training requires CUDA.")
+            with torch.cuda.device(self.device):
+                if not torch.cuda.is_bf16_supported(including_emulation=False):
+                    raise RuntimeError(
+                        "Native BF16 is unavailable on this GPU."
+                    )
+
+        self.batch_builder = batch_builder
+        if len(batch_builder) == 0:
+            raise ValueError("Training requires at least one target.")
+        self.model = model.to(device=self.device, dtype=torch.float32)
+        self.optimizer = self._build_optimizer()
+        self.history = TrainingHistory()
+
+    def _build_optimizer(self):
+        """Assign each trainable parameter to exactly one AdamW group.
+
+        Shared parameters are registered once in first-encounter order.
+        Reject conflicting decay policies instead of relying on module order.
+        """
+        decay, exempt = [], []
+        assignments = {}
+
+        for path, module in self.model.named_modules():
+            for name, parameter in module.named_parameters(
+                recurse=False, remove_duplicate=False
+            ):
+                if not parameter.requires_grad:
+                    continue
+
+                regularize = (
+                    isinstance(module, (nn.Linear, nn.MultiheadAttention))
+                    and parameter.ndim >= 2
+                    and "weight" in name
+                )
+                key = id(parameter)
+                full_name = f"{path}.{name}" if path else name
+                if key in assignments:
+                    previous_policy, previous_name = assignments[key]
+                    if previous_policy != regularize:
+                        raise ValueError(
+                            "Conflicting weight decay policies for shared "
+                            f"parameter {previous_name!r} and {full_name!r}."
+                        )
+                    continue
+
+                assignments[key] = (regularize, full_name)
+                (decay if regularize else exempt).append(parameter)
+
+        expected = {id(p) for p in self.model.parameters() if p.requires_grad}
+        if not expected:
+            raise ValueError("Model has no trainable parameters.")
+
+        grouped = {id(p) for group in (decay, exempt) for p in group}
+        if grouped != expected or len(decay) + len(exempt) != len(expected):
+            raise RuntimeError(
+                "AdamW groups must cover every trainable parameter exactly once."
+            )
+
+        return torch.optim.AdamW(
+            [
+                {"params": decay, "weight_decay": self.config.weight_decay},
+                {"params": exempt, "weight_decay": 0.0},
+            ],
+            lr=self.config.learning_rate,
+            betas=(float(self.config.beta1), float(self.config.beta2)),
+            eps=float(self.config.eps),
+        )
