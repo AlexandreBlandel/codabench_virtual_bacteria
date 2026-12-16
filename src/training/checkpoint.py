@@ -463,3 +463,111 @@ def _check_signature(saved, current):
                 key in before and key in after and before[key] == after[key],
                 f"Incompatible module setting: {label}.{key}.",
             )
+# Trainer does not expose backend overrides. Preserve automatic selection
+# on the destination device instead of forcing a saved execution backend.
+_ADAMW_OPTIONS = {
+    "maximize": False,
+    "amsgrad": False,
+    "differentiable": False,
+    "decoupled_weight_decay": True,
+    "capturable": False,
+    "foreach": None,
+    "fused": None,
+}
+
+
+def _check_adamw_options(group, group_index):
+    """Enforce the Trainer policy before AdamW can replace group settings."""
+    for name, expected in _ADAMW_OPTIONS.items():
+        # Missing keys differ from explicit None. Reject 0/1 as booleans.
+        _require(
+            name in group and group[name] is expected,
+            f"AdamW group {group_index}: expected {name}={expected!r}.",
+        )
+
+
+def _check_optimizer(snapshot, config, history):
+    """Match serialized AdamW indices and moments to ordered parameter names."""
+    state = snapshot["optimizer_state"]
+    weights = snapshot["model_state"]
+    names = snapshot["metadata"]["parameter_groups"]
+    groups = state["param_groups"]
+    _require(len(groups) == len(names) == 2, "Invalid AdamW groups.")
+    by_id = {}
+    for group_index, (group, labels, decay) in enumerate(
+        zip(groups, names, (config.weight_decay, 0.0))
+    ):
+        _check_adamw_options(group, group_index)
+        _require(
+            isinstance(group["betas"], (list, tuple))
+            and len(group["betas"]) == 2
+            and all(
+                _finite_number(value)
+                for value in (
+                    group["lr"],
+                    group["weight_decay"],
+                    group["eps"],
+                    *group["betas"],
+                )
+            ),
+            f"Invalid numeric settings for AdamW group {group_index}.",
+        )
+        _require(
+            len(labels) == len(group["params"])
+            and group["lr"] == config.learning_rate
+            and group["weight_decay"] == decay
+            and tuple(group["betas"]) == (config.beta1, config.beta2)
+            and group["eps"] == config.eps,
+            "Inconsistent AdamW settings.",
+        )
+        for index, name in zip(group["params"], labels):
+            _require(
+                type(index) is int and index == len(by_id) and name in weights,
+                "Invalid parameter mapping.",
+            )
+            by_id[index] = name
+    _require(
+        len(by_id) == len(set(by_id.values())) and by_id,
+        "Duplicate or missing parameters.",
+    )
+    # Verify both directions: reject dropped moments and unexpected states.
+    steps = snapshot["metadata"].get("optimizer_steps")
+    _require(
+        isinstance(steps, dict) and set(steps) == set(by_id.values()),
+        "Missing or incompatible optimizer_steps metadata.",
+    )
+    entries = state["state"]
+    _require(isinstance(entries, dict) and entries, "Missing AdamW state.")
+    _require(
+        all(type(i) is int and i in by_id for i in entries),
+        "Unknown AdamW parameter.",
+    )
+    for index, name in by_id.items():
+        expected = steps[name]
+        if expected is None:
+            _require(
+                index not in entries, f"Unexpected AdamW state for {name}."
+            )
+            continue
+        _require(index in entries, f"Missing AdamW state for {name}.")
+        entry = entries[index]
+        _require(
+            isinstance(entry, dict) and "max_exp_avg_sq" not in entry,
+            f"Unexpected AMSGrad state for {name}.",
+        )
+        step = _adam_step(entry, name, history.total_steps)
+        _require(
+            type(expected) is int and step == expected,
+            f"Inconsistent AdamW step for {name}.",
+        )
+        weight = weights[name]
+        for key in ("exp_avg", "exp_avg_sq"):
+            moment = entry.get(key)
+            _require(
+                isinstance(moment, torch.Tensor)
+                and moment.shape == weight.shape
+                and moment.dtype == weight.dtype
+                and torch.isfinite(moment).all(),
+                f"Invalid {key} for {name}.",
+            )
+        _require((entry["exp_avg_sq"] >= 0).all(), "Negative second moment.")
