@@ -388,3 +388,48 @@ class Trainer:
         self.optimizer.step()
         self.history.total_steps += 1
         return stats, norm.detach()
+
+    def _limit(self, elapsed):
+        """Return the first active stop reason or None.
+
+        The elapsed argument includes previous epochs and the current epoch
+        in seconds. Ties are resolved in step, time, then epoch order.
+        """
+        cfg = self.config
+        if (
+            cfg.max_steps is not None
+            and self.history.total_steps >= cfg.max_steps
+        ):
+            return "max_steps"
+        if cfg.max_seconds is not None and elapsed >= cfg.max_seconds:
+            return "max_seconds"
+        if len(self.history.epochs) >= cfg.max_epochs:
+            return "max_epochs"
+        return None
+
+    @staticmethod
+    def _check_target_rows(batch, seen):
+        """Validate local observation indices and mark them as visited.
+
+        Args:
+            batch (TrainingBatch): Batch with a plan of target row indices.
+            seen (numpy.ndarray): Boolean mask updated in place. The mask
+                uses one byte per expected observation for this epoch.
+
+        Raises:
+            ValueError: For inconsistent counts, invalid or repeated indices.
+        """
+        rows = np.concatenate(
+            [context.target_rows for context in batch.plan.contexts]
+        )
+        if (
+            rows.ndim != 1
+            or rows.dtype.kind not in "iu"
+            or rows.size != batch.n_targets
+            or (rows < 0).any()
+            or (rows >= seen.size).any()
+        ):
+            raise ValueError("Invalid target rows or inconsistent batch size.")
+        if np.unique(rows).size != rows.size or seen[rows].any():
+            raise ValueError("Repeated target row within the current epoch.")
+        seen[rows] = True
