@@ -84,3 +84,147 @@ def _exact_fields(record, cls):
         and set(record) == {f.name for f in fields(cls)},
         f"Invalid {cls.__name__} fields.",
     )
+
+
+def serialize_training_history(history):
+    """Convert a completed history to independent JSON-compatible values.
+
+    Args:
+        history (TrainingHistory): History at a complete epoch boundary.
+
+    Returns:
+        dict: Stored fields and an ordered list of epoch records.
+
+    Raises:
+        ValueError: If the history is empty, partial, failed or inconsistent.
+    """
+    record = _plain(asdict(history))
+    deserialize_training_history(record)
+    return record
+
+
+def _finite_number(value):
+    """Accept finite JSON numbers, excluding booleans and oversized integers."""
+    try:
+        return type(value) in (int, float) and math.isfinite(value)
+    except OverflowError:
+        return False
+
+
+def _validate_epoch_metrics(row, index):
+    """Check the counts, domains and derived quantities recorded by Trainer."""
+    _exact_fields(row, EpochMetrics)
+    epoch = EpochMetrics(**row)
+    prefix = f"Epoch {index}: "
+    _require(epoch.complete is True, prefix + "expected a complete epoch.")
+
+    for name, value in row.items():
+        if name == "complete" or (
+            name == "peak_gpu_memory_bytes" and value is None
+        ):
+            continue
+        _require(
+            _finite_number(value), prefix + f"invalid numeric field {name}."
+        )
+        if name.startswith("n_") or name in ("epoch", "peak_gpu_memory_bytes"):
+            _require(
+                type(value) is int and value >= 0,
+                prefix + f"{name} must be a nonnegative integer.",
+            )
+
+    _require(epoch.epoch == index, prefix + "nonconsecutive epoch index.")
+    _require(
+        0 < epoch.n_batches <= epoch.n_contexts <= epoch.n_targets,
+        prefix + "expected 0 < n_batches <= n_contexts <= n_targets.",
+    )
+    for name in (
+        "learning_rate",
+        "dispersion",
+        "elapsed_seconds",
+        "mean_batch_size",
+        "targets_per_second",
+        "steps_per_second",
+    ):
+        _require(row[name] > 0, prefix + f"{name} must be positive.")
+
+    _require(
+        0 <= epoch.mean_gradient_norm <= epoch.max_gradient_norm,
+        prefix + "inconsistent gradient norms.",
+    )
+    _require(
+        0 <= epoch.clipped_fraction <= 1,
+        prefix + "clipped_fraction must be between zero and one.",
+    )
+    clipped = epoch.clipped_fraction * epoch.n_batches
+    _require(
+        math.isclose(clipped, round(clipped), rel_tol=0, abs_tol=1e-8),
+        prefix + "clipped_fraction implies a fractional update count.",
+    )
+
+    accesses = epoch.n_targets + epoch.n_fingerprint_observations
+    _require(
+        1 <= epoch.genomic_reuse_factor <= accesses / epoch.n_batches,
+        prefix + "genomic_reuse_factor outside feasible bounds.",
+    )
+
+    # Trainer computes these ratios in double precision before serialization.
+    expected = {
+        "mean_batch_size": epoch.n_targets / epoch.n_batches,
+        "targets_per_second": epoch.n_targets / epoch.elapsed_seconds,
+        "steps_per_second": epoch.n_batches / epoch.elapsed_seconds,
+    }
+    for name, ratio in expected.items():
+        _require(
+            math.isclose(row[name], ratio, rel_tol=1e-9),
+            prefix + f"inconsistent {name}.",
+        )
+    return epoch
+
+
+def deserialize_training_history(record):
+    """Rebuild and validate the recorded epochs and global counters.
+
+    Args:
+        record (dict): Primitive fields produced by serialize_training_history.
+
+    Returns:
+        TrainingHistory: A new history with immutable EpochMetrics entries.
+
+    Raises:
+        ValueError: If counts, rates or completion flags are inconsistent.
+
+    Elapsed time is cumulative in seconds. An attempt that timed out before
+    the first update can add time without producing an epoch record.
+    """
+    _exact_fields(record, TrainingHistory)
+    _require(
+        isinstance(record["epochs"], list) and record["epochs"],
+        "A checkpoint requires at least one completed epoch.",
+    )
+    epochs = [
+        _validate_epoch_metrics(row, index)
+        for index, row in enumerate(record["epochs"])
+    ]
+    history = TrainingHistory(**{**record, "epochs": epochs})
+    _require(
+        history.error_message is None
+        and history.stop_reason in (*_LIMITS, None),
+        "Cannot resume an abnormal termination.",
+    )
+    _require(
+        type(history.total_steps) is int and history.unrecorded_steps == 0,
+        "History has inconsistent update counts.",
+    )
+    # A time limit can expire before the next epoch produces its first
+    # update. Such an attempt contributes elapsed time but no epoch record.
+    recorded = math.fsum(e.elapsed_seconds for e in epochs)
+    _require(
+        _finite_number(history.elapsed_seconds)
+        and history.elapsed_seconds > 0
+        and (
+            history.elapsed_seconds >= recorded
+            or math.isclose(history.elapsed_seconds, recorded, rel_tol=1e-9)
+        ),
+        "Invalid elapsed time.",
+    )
+    return history
