@@ -571,3 +571,123 @@ def _check_optimizer(snapshot, config, history):
                 f"Invalid {key} for {name}.",
             )
         _require((entry["exp_avg_sq"] >= 0).all(), "Negative second moment.")
+
+
+def _check_saved_limits(config, history):
+    """Check original limits before considering any continuation overrides.
+
+    Match Trainer._limit precedence at epoch boundaries. The time budget
+    is soft because an in-flight batch may finish after the deadline.
+    """
+    _require(
+        history.n_epochs <= config.max_epochs,
+        "History exceeds saved max_epochs.",
+    )
+    _require(
+        config.max_steps is None or history.total_steps <= config.max_steps,
+        "History exceeds saved max_steps.",
+    )
+
+    expected = None
+    if (
+        config.max_steps is not None
+        and history.total_steps == config.max_steps
+    ):
+        expected = "max_steps"
+    elif (
+        config.max_seconds is not None
+        and history.elapsed_seconds >= config.max_seconds
+    ):
+        expected = "max_seconds"
+    elif history.n_epochs == config.max_epochs:
+        expected = "max_epochs"
+
+    _require(
+        history.stop_reason == expected,
+        f"Inconsistent saved stop reason: expected {expected!r}, "
+        f"got {history.stop_reason!r}.",
+    )
+
+
+def validate_checkpoint(snapshot):
+    """Check a snapshot without constructing a destination trainer.
+
+    Args:
+        snapshot (dict): CPU checkpoint payload to validate in place.
+
+    Raises:
+        ValueError: If the format, history, tensor contents, optimizer
+            mapping or random generator payload fails validation.
+
+    Compatibility with the caller's model, data and CUDA generators is
+    checked separately during restoration.
+    """
+    _require(
+        isinstance(snapshot, dict)
+        and set(snapshot) == REQUIRED_CHECKPOINT_KEYS,
+        "Unexpected checkpoint fields.",
+    )
+    _require(
+        type(snapshot["format_version"]) is int
+        and snapshot["format_version"] == CHECKPOINT_FORMAT_VERSION,
+        "Unsupported checkpoint format version.",
+    )
+    try:
+        meta = snapshot["metadata"]
+        _check_id(meta["experiment_id"])
+        _require(
+            isinstance(meta["fingerprint"], str)
+            and meta["fingerprint"].strip()
+            and isinstance(meta["model_config"], dict)
+            and {"model_class", "device", "torch_version", "batch_config"}
+            <= meta.keys(),
+            "Missing experiment metadata.",
+        )
+        signature = meta.get("model_signature")
+        _require(
+            isinstance(signature, dict)
+            and "" in signature
+            and all(
+                isinstance(path, str)
+                and isinstance(item, dict)
+                and isinstance(item.get("class"), str)
+                and isinstance(item.get("settings"), dict)
+                for path, item in signature.items()
+            )
+            and signature[""]["class"] == meta["model_class"],
+            "Missing or invalid model_signature. Recreate the checkpoint.",
+        )
+        _require(
+            isinstance(meta["torch_version"], str)
+            and meta["torch_version"].strip(),
+            "Invalid torch_version.",
+        )
+        _exact_fields(snapshot["training_config"], TrainingConfig)
+        config = TrainingConfig(**snapshot["training_config"])
+        history = deserialize_training_history(snapshot["training_history"])
+        _require(
+            all(e.n_targets == meta["n_targets"] for e in history.epochs),
+            "Epoch size does not match the checkpoint.",
+        )
+        _check_saved_limits(config, history)
+        weights = snapshot["model_state"]
+        _require(
+            isinstance(weights, dict)
+            and weights
+            and all(
+                isinstance(t, torch.Tensor) and torch.isfinite(t).all()
+                for t in weights.values()
+            ),
+            "Invalid model state.",
+        )
+        _check_optimizer(snapshot, config, history)
+        _validate_rng(snapshot["rng_state"])
+    except (
+        KeyError,
+        TypeError,
+        AttributeError,
+        IndexError,
+        RuntimeError,
+        OverflowError,
+    ) as exc:
+        raise ValueError(f"Malformed checkpoint: {exc}") from exc
