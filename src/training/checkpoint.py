@@ -228,3 +228,73 @@ def deserialize_training_history(record):
         "Invalid elapsed time.",
     )
     return history
+
+
+def capture_rng_state():
+    """Capture the process-wide random number generators.
+
+    Returns:
+        dict: Python and NumPy global states, the PyTorch CPU state and
+            one state per visible CUDA device in device-index order.
+            The CUDA list is empty when CUDA is unavailable.
+
+    Independent generator objects are outside this snapshot.
+    """
+    kind, keys, position, cached, gaussian = np.random.get_state()
+    return {
+        "python": random.getstate(),
+        "numpy": (
+            kind,
+            keys.tolist(),
+            int(position),
+            int(cached),
+            float(gaussian),
+        ),
+        "torch": torch.get_rng_state(),
+        "cuda": torch.cuda.get_rng_state_all()
+        if torch.cuda.is_available()
+        else [],
+    }
+
+
+def _numpy_state(state):
+    """Validate and rebuild the NumPy MT19937 tuple from primitive values."""
+    kind, keys, position, cached, gaussian = state
+    _require(
+        kind == "MT19937"
+        and isinstance(keys, list)
+        and len(keys) == 624
+        and all(type(k) is int and 0 <= k < 2**32 for k in keys)
+        and type(position) is int
+        and 0 <= position <= 624
+        and type(cached) is int
+        and cached in (0, 1)
+        and _finite_number(gaussian),
+        "Invalid NumPy generator state.",
+    )
+    return kind, np.asarray(keys, dtype=np.uint32), position, cached, gaussian
+
+
+def _validate_rng(state):
+    """Check generator payloads without changing process-wide randomness."""
+    _require(
+        isinstance(state, dict)
+        and set(state) == {"python", "numpy", "torch", "cuda"},
+        "Invalid RNG fields.",
+    )
+    random.Random().setstate(state["python"])
+    np.random.RandomState(0).set_state(_numpy_state(state["numpy"]))
+    torch.Generator(device="cpu").set_state(state["torch"])
+    _require(
+        isinstance(state["cuda"], list)
+        and all(
+            isinstance(item, torch.Tensor)
+            and item.dtype == torch.uint8
+            and item.ndim == 1
+            and item.device.type == "cpu"
+            and item.is_contiguous()
+            and item.numel() > 0
+            for item in state["cuda"]
+        ),
+        "Invalid CUDA generator states.",
+    )
