@@ -392,3 +392,74 @@ def _optimizer_steps(trainer):
             else _adam_step(entry, name, trainer.history.total_steps)
         )
     return steps
+
+
+def _batch_config(builder):
+    """Normalize the builder configuration, when present, for comparison."""
+    config = getattr(builder, "config", None)
+    return _plain(asdict(config) if is_dataclass(config) else config)
+
+
+def _class_name(model):
+    """Return the qualified class path used in compatibility checks."""
+    cls = type(model)
+    return f"{cls.__module__}.{cls.__qualname__}"
+
+
+# Behavioral settings that are not reliably represented by tensor shapes.
+# Only inspect declared attributes, never counters or the train/eval flag.
+_MODULE_SETTINGS = (
+    "p",
+    "dropout",
+    "categorical_dropout",
+    "num_heads",
+    "n_heads",
+    "norm_first",
+    "batch_first",
+    "eps",
+    "min_dispersion",
+    "category_sizes",
+    "activation_relu_or_gelu",
+    "approximate",
+    "negative_slope",
+    "padding_idx",
+    "scale_grad_by_freq",
+    "max_norm",
+    "norm_type",
+)
+
+
+def _model_signature(model):
+    """Describe the live module tree independently of caller metadata.
+
+    Custom behavior outside the listed settings must still be covered by
+    model_config or the caller's fingerprint.
+    """
+    signature = {}
+    for path, module in model.named_modules():
+        settings = {}
+        for name in _MODULE_SETTINGS:
+            value = vars(module).get(name)
+            if value is not None and not callable(value):
+                settings[name] = _plain(value)
+        signature[path] = {"class": _class_name(module), "settings": settings}
+    return signature
+
+
+def _check_signature(saved, current):
+    """Identify the first changed module or behavioral setting."""
+    _require(
+        saved.keys() == current.keys(), "Incompatible model module paths."
+    )
+    for path, module in current.items():
+        label = path or "<root>"
+        _require(
+            saved[path]["class"] == module["class"],
+            f"Incompatible module class at {label}.",
+        )
+        before, after = saved[path]["settings"], module["settings"]
+        for key in sorted(before.keys() | after.keys()):
+            _require(
+                key in before and key in after and before[key] == after[key],
+                f"Incompatible module setting: {label}.{key}.",
+            )
