@@ -346,3 +346,49 @@ def restore_rng_state(state):
     except (Exception, KeyboardInterrupt):
         _set_rng(previous)
         raise
+
+
+def _group_names(trainer):
+    """Map optimizer groups to parameter names in serialization order."""
+    names = {id(p): name for name, p in trainer.model.named_parameters()}
+    return [
+        [names[id(p)] for p in group["params"]]
+        for group in trainer.optimizer.param_groups
+    ]
+
+
+def _adam_step(entry, name, total_steps):
+    """Read the scalar counter for a parameter that received a gradient."""
+    _require(isinstance(entry, dict), f"Invalid AdamW state for {name}.")
+    counter = entry.get("step")
+    _require(
+        isinstance(counter, torch.Tensor)
+        and counter.ndim == 0
+        and counter.is_floating_point(),
+        f"Expected a scalar AdamW step tensor for {name}.",
+    )
+    step = counter.item()
+    _require(
+        0 < step <= total_steps and step.is_integer(),
+        f"Invalid AdamW step for {name}.",
+    )
+    return int(step)
+
+
+def _optimizer_steps(trainer):
+    """Record live state by name independently of serialized AdamW indices.
+
+    None means AdamW has not initialized this parameter yet. Reading the
+    optimizer with get() avoids creating entries for unused parameters.
+    """
+    steps = {}
+    for name, parameter in trainer.model.named_parameters():
+        if not parameter.requires_grad:
+            continue
+        entry = trainer.optimizer.state.get(parameter)
+        steps[name] = (
+            None
+            if entry is None
+            else _adam_step(entry, name, trainer.history.total_steps)
+        )
+    return steps
