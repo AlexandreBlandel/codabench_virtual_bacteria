@@ -298,3 +298,51 @@ def _validate_rng(state):
         ),
         "Invalid CUDA generator states.",
     )
+
+
+def _set_rng(state):
+    """Apply prevalidated states to all four global generator families."""
+    random.setstate(state["python"])
+    np.random.set_state(_numpy_state(state["numpy"]))
+    torch.set_rng_state(state["torch"])
+    torch.cuda.set_rng_state_all(state["cuda"])
+
+
+def restore_rng_state(state):
+    """Replace global generator states after checking backend compatibility.
+
+    Args:
+        state (dict): Output of capture_rng_state from a compatible host.
+
+    Raises:
+        ValueError: If the CUDA device count or saved state is incompatible.
+        RuntimeError: If a generator backend rejects its state.
+
+    CUDA states are probed on temporary generators first. If application
+    fails, the function attempts to restore the previous global states.
+    """
+    _validate_rng(state)
+    previous = capture_rng_state()
+    _require(
+        len(previous["cuda"]) == len(state["cuda"]),
+        "CUDA device count differs. Use restore_rng=False for a non-exact restore.",
+    )
+    # Probe every backend before touching any process-global generator.
+    # CPU-only checkpoint inspection does not require the original hardware.
+    for index, saved in enumerate(state["cuda"]):
+        try:
+            probe = torch.Generator(device=f"cuda:{index}")
+            probe.set_state(saved)
+            _require(
+                torch.equal(probe.get_state(), saved),
+                f"CUDA RNG state does not round-trip on cuda:{index}.",
+            )
+        except (RuntimeError, TypeError) as exc:
+            raise ValueError(
+                f"Invalid CUDA RNG state for cuda:{index}."
+            ) from exc
+    try:
+        _set_rng(state)
+    except (Exception, KeyboardInterrupt):
+        _set_rng(previous)
+        raise
