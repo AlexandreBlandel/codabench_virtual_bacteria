@@ -433,3 +433,132 @@ class Trainer:
         if np.unique(rows).size != rows.size or seen[rows].any():
             raise ValueError("Repeated target row within the current epoch.")
         seen[rows] = True
+
+    def _run_epoch(self, start):
+        """Accumulate metrics from a perf_counter start time in seconds.
+
+        Plan-aware batches are checked for unique target rows. Batches
+        without plans support count checks only. All batches in one epoch
+        must use the same convention.
+        """
+        history = self.history
+        epoch = history.n_epochs
+        if epoch == 0:
+            torch.manual_seed(int(self.config.seed))
+        self.model.train()
+        cuda = self.device.type == "cuda"
+        if cuda:
+            torch.cuda.reset_peak_memory_stats(self.device)
+        totals = torch.zeros(3, device=self.device, dtype=torch.float64)
+        norm_sum = totals.new_zeros(())
+        norm_max = totals.new_zeros(())
+        clipped = totals.new_zeros(())
+        targets = steps = contexts = fingerprints = genomic = 0
+        # len(builder) counts targets, not batches. Lightweight test doubles
+        # without plans support count checks only.
+        expected = len(self.batch_builder)
+        if expected == 0:
+            raise ValueError("An epoch must contain at least one target.")
+        seen = None
+        batches = iter(self.batch_builder.iter_epoch(epoch=epoch))
+
+        def limit():
+            return self._limit(
+                history.elapsed_seconds + (perf_counter() - start)
+            )
+
+        while targets < expected and limit() is None:
+            batch = next(batches, None)
+            if batch is None:
+                raise ValueError(
+                    f"Epoch ended after {targets}/{expected} targets."
+                )
+            if batch.n_targets <= 0 or batch.n_genomic <= 0:
+                raise ValueError(
+                    f"Empty training batch ({self._step_context(batch)})."
+                )
+            if targets + batch.n_targets > expected:
+                raise ValueError(
+                    "Batch exceeds the expected epoch target count."
+                )
+            has_plan = hasattr(batch, "plan")
+            if steps == 0 and has_plan:
+                seen = np.zeros(expected, dtype=np.bool_)
+            if has_plan != (seen is not None):
+                raise ValueError(
+                    "Inconsistent batch plan availability within epoch."
+                )
+            if has_plan:
+                self._check_target_rows(batch, seen)
+            if limit() is not None:
+                break
+            stats, norm = self._train_step(batch)
+            totals.add_(stats, alpha=batch.n_targets)
+            norm_sum.add_(norm)
+            norm_max = torch.maximum(norm_max, norm)
+            clipped.add_(norm > self.config.max_grad_norm)
+            targets += batch.n_targets
+            steps += 1
+            contexts += batch.n_contexts
+            fingerprints += batch.n_fingerprint_observations
+            genomic += batch.n_genomic
+            interval = self.config.log_interval
+            if (
+                interval
+                and history.total_steps % interval == 0
+                and logger.isEnabledFor(logging.INFO)
+            ):
+                logger.info(
+                    "Epoch %d batch %d step %d targets %d mean NLL %.5f",
+                    epoch + 1,
+                    steps,
+                    history.total_steps,
+                    targets,
+                    totals[0].item() / targets,
+                )
+
+        # Distinct bounded indices plus the expected count imply full coverage.
+        if targets == expected:
+            sentinel = object()
+            if next(batches, sentinel) is not sentinel:
+                raise ValueError(
+                    "Unexpected extra batch after epoch completion."
+                )
+        if history.unrecorded_steps != steps:
+            raise RuntimeError(
+                "Optimizer step count disagrees with epoch metrics."
+            )
+
+        peak = None
+        if cuda:
+            torch.cuda.synchronize(self.device)
+            peak = torch.cuda.max_memory_allocated(self.device)
+        elapsed = perf_counter() - start
+        history.elapsed_seconds += elapsed
+        result = None
+        if steps:
+            nll, capped, dispersion = (totals / targets).tolist()
+            result = EpochMetrics(
+                epoch=epoch,
+                complete=targets == expected,
+                n_targets=targets,
+                n_batches=steps,
+                n_contexts=contexts,
+                n_fingerprint_observations=fingerprints,
+                mean_batch_size=targets / steps,
+                genomic_reuse_factor=(targets + fingerprints) / genomic,
+                training_nll=nll,
+                capped_nll=capped,
+                dispersion=dispersion,
+                learning_rate=self.optimizer.param_groups[0]["lr"],
+                mean_gradient_norm=norm_sum.item() / steps,
+                max_gradient_norm=norm_max.item(),
+                clipped_fraction=clipped.item() / steps,
+                elapsed_seconds=elapsed,
+                targets_per_second=targets / elapsed,
+                steps_per_second=steps / elapsed,
+                peak_gpu_memory_bytes=peak,
+            )
+            history.epochs.append(result)
+        history.stop_reason = self._limit(history.elapsed_seconds)
+        return result
