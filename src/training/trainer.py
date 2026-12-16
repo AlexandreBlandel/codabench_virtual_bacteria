@@ -407,6 +407,35 @@ class Trainer:
             return "max_epochs"
         return None
 
+    def train_epoch(self):
+        """Advance one epoch under the same global limits as fit.
+
+        Returns:
+            EpochMetrics or None: A complete or partial record. Returns None
+                after normal completion or when stopped before the first step.
+
+        Raises:
+            RuntimeError: If a previous run failed or was interrupted.
+            ValueError: If the batch stream violates the epoch contract.
+
+        Exceptions and keyboard interrupts are recorded and re-raised.
+        Successful updates in an unfinished record remain in total_steps.
+        """
+        history = self.history
+        self._check_run_state()
+        if history.finished:
+            return None
+        start = perf_counter()
+        previous_elapsed = history.elapsed_seconds
+        try:
+            return self._run_epoch(start)
+        except (Exception, KeyboardInterrupt) as error:
+            history.elapsed_seconds = previous_elapsed + (
+                perf_counter() - start
+            )
+            history.mark_failure(error)
+            raise
+
     @staticmethod
     def _check_target_rows(batch, seen):
         """Validate local observation indices and mark them as visited.
@@ -562,3 +591,26 @@ class Trainer:
             history.epochs.append(result)
         history.stop_reason = self._limit(history.elapsed_seconds)
         return result
+
+    def _check_run_state(self):
+        """Prevent replaying an epoch after an incomplete update sequence."""
+        if self.history.terminated_abnormally:
+            raise RuntimeError(
+                "Cannot resume an abnormally terminated run. "
+                "Create a new trainer or restore a valid checkpoint."
+            )
+
+    def fit(self):
+        """Run epochs until a global limit is reached.
+
+        Returns:
+            TrainingHistory: Shared history. Repeated calls after normal
+                completion return it without performing further updates.
+
+        Raises:
+            RuntimeError: If the session previously failed or was interrupted.
+        """
+        self._check_run_state()
+        while not self.history.finished:
+            self.train_epoch()
+        return self.history
