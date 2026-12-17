@@ -463,6 +463,71 @@ def _check_signature(saved, current):
                 key in before and key in after and before[key] == after[key],
                 f"Incompatible module setting: {label}.{key}.",
             )
+
+
+def _cpu_copy(value):
+    """Detach the snapshot from live weights, moments and mutable containers."""
+    if isinstance(value, torch.Tensor):
+        return value.detach().to(device="cpu", copy=True)
+    if isinstance(value, dict):
+        return {key: _cpu_copy(item) for key, item in value.items()}
+    if isinstance(value, (tuple, list)):
+        return type(value)(_cpu_copy(item) for item in value)
+    return value.item() if isinstance(value, np.generic) else value
+
+
+def build_checkpoint(trainer, *, experiment_id, fingerprint, model_config):
+    """Capture a validated CPU snapshot without writing files.
+
+    Args:
+        trainer (Trainer): Session with at least one complete epoch.
+        experiment_id (str): Stable identifier for this training experiment.
+        fingerprint (str): Caller-provided identity of the ordered inputs,
+            preprocessing and other dependencies external to the model.
+        model_config (dict): JSON-compatible constructor settings. Include
+            custom behavior that the live module signature cannot describe.
+
+    Returns:
+        dict: Versioned metadata, configurations, model tensors, AdamW
+            state, history and global random generator states.
+
+    Raises:
+        ValueError: If the experiment identity or saved state is invalid.
+        TypeError: If configuration values cannot be serialized.
+    """
+    _check_id(experiment_id)
+    history = serialize_training_history(trainer.history)
+    _require(
+        trainer._limit(trainer.history.elapsed_seconds)
+        == trainer.history.stop_reason,
+        "Inconsistent saved stop reason.",
+    )
+    metadata = {
+        "experiment_id": experiment_id,
+        "fingerprint": fingerprint,
+        "model_class": _class_name(trainer.model),
+        "model_signature": _model_signature(trainer.model),
+        "model_config": _plain(model_config),
+        "batch_config": _batch_config(trainer.batch_builder),
+        "n_targets": len(trainer.batch_builder),
+        "parameter_groups": _group_names(trainer),
+        "optimizer_steps": _optimizer_steps(trainer),
+        "torch_version": str(torch.__version__),
+        "device": str(next(trainer.model.parameters()).device),
+    }
+    snapshot = {
+        "format_version": CHECKPOINT_FORMAT_VERSION,
+        "metadata": metadata,
+        "training_config": _plain(asdict(trainer.config)),
+        "training_history": history,
+        "model_state": _cpu_copy(trainer.model.state_dict()),
+        "optimizer_state": _cpu_copy(trainer.optimizer.state_dict()),
+        "rng_state": capture_rng_state(),
+    }
+    validate_checkpoint(snapshot)
+    return snapshot
+
+
 # Trainer does not expose backend overrides. Preserve automatic selection
 # on the destination device instead of forcing a saved execution backend.
 _ADAMW_OPTIONS = {
