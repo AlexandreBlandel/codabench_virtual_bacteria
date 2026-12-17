@@ -787,6 +787,153 @@ def atomic_save(path, write):
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
+
+
+def _same_state(left, right):
+    """Compare nested CPU snapshots without ambiguous tensor truth values."""
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, torch.Tensor):
+        return left.dtype == right.dtype and torch.equal(left, right)
+    if isinstance(left, dict):
+        return left.keys() == right.keys() and all(
+            _same_state(left[key], right[key]) for key in left
+        )
+    if isinstance(left, (list, tuple)):
+        return len(left) == len(right) and all(
+            _same_state(a, b) for a, b in zip(left, right)
+        )
+    return left == right
+
+
+def _check_destination(path, snapshot, trainer, overwrite):
+    """Check both destinations before writing either file.
+
+    A valid last.pt is authoritative even when the JSON sidecar is stale.
+    One writer per experiment is required throughout validation and save.
+    """
+    sidecar = path.with_name("config.json")
+    for target in (path, sidecar):
+        _require(
+            not target.is_symlink()
+            and (not target.exists() or target.is_file()),
+            f"Unsafe checkpoint destination: {target}.",
+        )
+    if overwrite:
+        return
+    if not path.exists():
+        if sidecar.exists():
+            raise FileExistsError(f"Found {sidecar} without last.pt.")
+        return
+
+    try:
+        previous = load_checkpoint(path)
+    except Exception as exc:
+        raise FileExistsError(
+            f"Cannot validate {path}. Existing checkpoint preserved."
+        ) from exc
+
+    meta = snapshot["metadata"]
+    validate_compatibility(
+        previous,
+        trainer,
+        experiment_id=meta["experiment_id"],
+        fingerprint=meta["fingerprint"],
+        model_config=meta["model_config"],
+    )
+    for key, value in previous["training_config"].items():
+        if key not in _LIMITS:
+            _require(
+                value == snapshot["training_config"][key],
+                f"Incompatible training setting: {key}.",
+            )
+
+    old = previous["training_history"]
+    new = snapshot["training_history"]
+    count = len(old["epochs"])
+    _require(
+        len(new["epochs"]) >= count
+        and new["total_steps"] >= old["total_steps"]
+        and new["elapsed_seconds"] >= old["elapsed_seconds"],
+        "Refusing to overwrite a more advanced checkpoint.",
+    )
+    _require(
+        new["epochs"][:count] == old["epochs"],
+        "Checkpoint history diverges from the saved experiment.",
+    )
+    if len(new["epochs"]) == count:
+        for key in ("model_state", "optimizer_state", "rng_state"):
+            _require(
+                _same_state(previous[key], snapshot[key]),
+                f"Different {key} at the same checkpoint position.",
+            )
+
+
+def save_checkpoint(
+    trainer,
+    *,
+    experiment_id,
+    fingerprint,
+    model_config,
+    root="checkpoints",
+    overwrite=False,
+):
+    """Save a complete epoch under root/experiment_id/last.pt.
+
+    Args:
+        trainer (Trainer): Session accepted by build_checkpoint.
+        experiment_id (str): Single directory name identifying the experiment.
+        fingerprint (str): Identity of the ordered data and preprocessing.
+        model_config (dict): JSON-compatible model constructor settings.
+        root (str or Path): Trusted parent directory for experiments.
+        overwrite (bool): Explicitly allow loss of an incompatible, newer
+            or unreadable checkpoint. Path and new-state checks still apply.
+
+    Returns:
+        Path: Location of the saved last.pt file.
+
+    Raises:
+        FileExistsError: If the existing checkpoint cannot be validated
+            or only config.json remains and overwrite is disabled.
+        ValueError: For unsafe paths, invalid state or incompatible history.
+        OSError: If last.pt cannot be written or replaced.
+
+    By default, the old history must be a prefix of the new one. At equal
+    progress, model, optimizer and RNG states must match. A failed JSON
+    write emits a warning after last.pt has already been replaced.
+    """
+    _require(type(overwrite) is bool, "overwrite must be a boolean.")
+    snapshot = build_checkpoint(
+        trainer,
+        experiment_id=experiment_id,
+        fingerprint=fingerprint,
+        model_config=model_config,
+    )
+    folder = Path(root) / experiment_id
+    _require(
+        not folder.is_symlink(), "Experiment directory cannot be a symlink."
+    )
+    path = folder / "last.pt"
+    _check_destination(path, snapshot, trainer, overwrite)
+    summary = {
+        k: snapshot[k]
+        for k in ("format_version", "metadata", "training_config")
+    }
+    encoded = (json.dumps(summary, indent=2, allow_nan=False) + "\n").encode()
+    atomic_save(path, lambda stream: torch.save(snapshot, stream))
+    try:
+        atomic_save(
+            folder / "config.json", lambda stream: stream.write(encoded)
+        )
+    except OSError as exc:
+        warnings.warn(
+            f"Checkpoint saved but config.json could not be updated: {exc}",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+    return path
+
+
 def load_checkpoint(path):
     """Read a trusted checkpoint on CPU using restricted deserialization.
 
