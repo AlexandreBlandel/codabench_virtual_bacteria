@@ -994,3 +994,99 @@ def validate_compatibility(
             saved.shape == tensor.shape and saved.dtype == tensor.dtype,
             f"Incompatible model tensor: {name}.",
         )
+
+
+def restore_checkpoint(
+    snapshot,
+    *,
+    model,
+    batch_builder,
+    experiment_id,
+    fingerprint,
+    model_config,
+    device="cpu",
+    limits=None,
+    restore_rng=True,
+    strict_version=False,
+):
+    """Restore a new trainer from a validated epoch boundary.
+
+    Args:
+        snapshot (dict): CPU payload from load_checkpoint or build_checkpoint.
+        model (torch.nn.Module): Compatible instance copied before loading.
+        batch_builder (TrainingBatchBuilder): Reused by the returned trainer.
+        experiment_id (str): Expected experiment identifier.
+        fingerprint (str): Expected ordered data and preprocessing identity.
+        model_config (dict): Expected constructor settings.
+        device (str or torch.device): Destination. BF16 requires compatible CUDA.
+        limits (dict or None): Optional global max_epochs, max_steps or
+            max_seconds overrides. Every active limit must allow progress.
+        restore_rng (bool): Restore global generators on the original device.
+            Set False for a device change or to retain current RNG states.
+        strict_version (bool): Reject a PyTorch version mismatch. Otherwise
+            a mismatch emits a RuntimeWarning.
+
+    Returns:
+        Trainer: Independent model and optimizer with cumulative counters.
+            Without overrides, a saved stop reason keeps the trainer stopped.
+
+    Raises:
+        ValueError: For invalid state, incompatible settings, exhausted
+            continuation limits or a strict version mismatch.
+        RuntimeError: If the device or backend cannot restore the state.
+
+    The original limits are checked before any override. For example,
+    max_epochs of 10 after four epochs allows six further epochs, subject
+    to the other limits. Exact replay also depends on the environment.
+    """
+    validate_checkpoint(snapshot)
+    _require(
+        type(strict_version) is bool and type(restore_rng) is bool,
+        "strict_version and restore_rng must be booleans.",
+    )
+    saved_version = snapshot["metadata"]["torch_version"]
+    if saved_version != str(torch.__version__):
+        message = (
+            f"PyTorch version mismatch: saved {saved_version}, "
+            f"current {torch.__version__}. Exact replay is not guaranteed."
+        )
+        _require(not strict_version, message)
+        warnings.warn(message, RuntimeWarning, stacklevel=2)
+    config = TrainingConfig(**snapshot["training_config"])
+    history = deserialize_training_history(snapshot["training_history"])
+    if limits is not None:
+        _require(
+            isinstance(limits, dict) and limits and limits.keys() <= _LIMITS,
+            "Only global stopping limits can be overridden.",
+        )
+        config = replace(config, **limits)
+
+    trainer = Trainer(copy.deepcopy(model), batch_builder, config, device)
+    validate_compatibility(
+        snapshot,
+        trainer,
+        experiment_id=experiment_id,
+        fingerprint=fingerprint,
+        model_config=model_config,
+    )
+    trainer.history = history
+    if limits is not None:
+        reason = trainer._limit(history.elapsed_seconds)
+        _require(
+            reason is None,
+            f"A continuation limit has already been reached: {reason}.",
+        )
+        history.stop_reason = None
+
+    trainer.model.load_state_dict(snapshot["model_state"], strict=True)
+    trainer.optimizer.load_state_dict(
+        copy.deepcopy(snapshot["optimizer_state"])
+    )
+    if restore_rng:
+        current_device = str(next(trainer.model.parameters()).device)
+        _require(
+            current_device == snapshot["metadata"]["device"],
+            "Device changed. Set restore_rng=False for a non-exact restore.",
+        )
+        restore_rng_state(snapshot["rng_state"])
+    return trainer
