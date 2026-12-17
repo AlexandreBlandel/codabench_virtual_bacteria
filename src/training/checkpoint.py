@@ -756,3 +756,34 @@ def validate_checkpoint(snapshot):
         OverflowError,
     ) as exc:
         raise ValueError(f"Malformed checkpoint: {exc}") from exc
+
+
+def atomic_save(path, write):
+    """Replace a file only after flushing a temporary file beside it.
+
+    Args:
+        path (str or Path): Destination, including its file name.
+        write (callable): Receives a writable binary stream and must
+            finish writing before returning.
+
+    Raises:
+        OSError: If writing, synchronizing or replacing the file fails.
+
+    Callback exceptions propagate. The temporary file is removed on
+    failure. Callers must coordinate concurrent writers themselves.
+    """
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            dir=path.parent, delete=False
+        ) as stream:
+            temporary = Path(stream.name)
+            write(stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
