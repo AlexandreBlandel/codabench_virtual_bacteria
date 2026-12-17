@@ -787,3 +787,63 @@ def atomic_save(path, write):
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
+def load_checkpoint(path):
+    """Read a trusted checkpoint on CPU using restricted deserialization.
+
+    Args:
+        path (str or Path): Path to last.pt. No sidecar is required.
+
+    Returns:
+        dict: Validated CPU snapshot suitable for restore_checkpoint.
+
+    Raises:
+        OSError: If the file cannot be opened.
+        ValueError: If a decoded snapshot fails format or state checks.
+
+    PyTorch decoding errors propagate. Loading does not restore global RNGs.
+    """
+    snapshot = torch.load(path, map_location="cpu", weights_only=True)
+    validate_checkpoint(snapshot)
+    return snapshot
+
+
+def validate_compatibility(
+    snapshot, trainer, *, experiment_id, fingerprint, model_config
+):
+    """Compare an already validated snapshot with a destination trainer.
+
+    Args:
+        snapshot (dict): Output of load_checkpoint or build_checkpoint.
+        trainer (Trainer): Destination with initialized optimizer groups.
+        experiment_id (str): Expected experiment identifier.
+        fingerprint (str): Expected identity of external inputs.
+        model_config (dict): Expected model constructor settings.
+
+    Raises:
+        ValueError: If identities, module settings, parameter groups,
+            batch configuration or tensor keys, shapes or dtypes differ.
+    """
+    meta = snapshot["metadata"]
+    expected = {
+        "experiment_id": experiment_id,
+        "fingerprint": fingerprint,
+        "model_class": _class_name(trainer.model),
+        "model_config": _plain(model_config),
+        "batch_config": _batch_config(trainer.batch_builder),
+        "n_targets": len(trainer.batch_builder),
+        "parameter_groups": _group_names(trainer),
+    }
+    for key, value in expected.items():
+        _require(meta[key] == value, f"Incompatible {key}.")
+    _check_signature(meta["model_signature"], _model_signature(trainer.model))
+    for group_index, group in enumerate(trainer.optimizer.param_groups):
+        _check_adamw_options(group, group_index)
+    weights = snapshot["model_state"]
+    target = trainer.model.state_dict()
+    _require(target.keys() == weights.keys(), "Incompatible model keys.")
+    for name, tensor in target.items():
+        saved = weights[name]
+        _require(
+            saved.shape == tensor.shape and saved.dtype == tensor.dtype,
+            f"Incompatible model tensor: {name}.",
+        )
